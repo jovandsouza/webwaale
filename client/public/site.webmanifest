@@ -1,0 +1,17 @@
+{
+  "name": "WebWaale — Professional websites for Indian small businesses",
+  "short_name": "WebWaale",
+  "description": "Affordable, mobile-first websites for Indian small businesses.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#faf7f1",
+  "theme_color": "#faf7f1",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

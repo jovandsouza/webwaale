@@ -1,0 +1,30 @@
+# Dependencies
+node_modules
+
+# Build output (regenerated inside the image)
+client/dist
+server/dist
+
+# Local database, uploads, logs
+server/data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# Environment / secrets
+.env
+.env.*
+!.env.production.example
+
+# Source archive
+webwaale-source-package.zip
+webwaale-source-package.tar.gz
+
+# VCS and misc
+.git
+.gitignore
+ech_test
+coverage
+*.tsbuildinfo
