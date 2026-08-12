@@ -1,9 +1,8 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { Router, json, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import type { AppConfig } from '../config.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import {
   addAsset,
   countAssets,
@@ -16,7 +15,7 @@ import {
   saveAnswers,
   type OnboardingFormRow,
 } from '../services/onboardingService.js';
-import { UploadError, storeUpload, servingPolicy } from '../services/uploadService.js';
+import { UploadError, createUploadStore, storeUpload, servingPolicy } from '../services/uploadService.js';
 import { createEmailService } from '../services/emailService.js';
 import { validateAnswersForSubmit } from '../validation/onboardingValidation.js';
 
@@ -33,14 +32,14 @@ import { validateAnswersForSubmit } from '../validation/onboardingValidation.js'
 
 type TokenProblem = 'not_found' | 'revoked' | 'expired';
 
-function resolveForm(
+async function resolveForm(
   token: string,
   now = Date.now(),
-): { form: OnboardingFormRow; problem?: never } | { form?: never; problem: TokenProblem } {
+): Promise<{ form: OnboardingFormRow; problem?: never } | { form?: never; problem: TokenProblem }> {
   if (!token || token.length < 20 || token.length > 200) {
     return { problem: 'not_found' };
   }
-  const form = getFormByToken(token);
+  const form = await getFormByToken(token);
   if (!form) return { problem: 'not_found' };
   if (form.revoked_at) return { problem: 'revoked' };
   if (form.expires_at) {
@@ -71,6 +70,7 @@ function respondTokenProblem(res: Response, problem: TokenProblem): void {
 export function createOnboardingRouter(config: AppConfig): Router {
   const router = Router();
   const emailService = createEmailService(config);
+  const store = createUploadStore(config);
   const rateLimiter = createRateLimiter(config.onboardingRateLimitMax, config.rateLimitWindowMs);
   // Autosave fires on nearly every edit, so it gets a much more generous
   // budget than uploads and submissions.
@@ -107,30 +107,33 @@ export function createOnboardingRouter(config: AppConfig): Router {
   // Cheap token check BEFORE the file is buffered into memory, so an
   // attacker cannot force multi-MB allocations using an invalid token.
   const tokenGuard = (req: Request, res: Response, next: NextFunction): void => {
-    const resolved = resolveForm(req.params.token);
-    if (!resolved.form) {
-      respondTokenProblem(res, resolved.problem);
-      return;
-    }
-    if (resolved.form.status === 'submitted') {
-      res.status(409).json({ error: 'This form has already been submitted.' });
-      return;
-    }
-    next();
+    void resolveForm(req.params.token)
+      .then((resolved) => {
+        if (!resolved.form) {
+          respondTokenProblem(res, resolved.problem);
+          return;
+        }
+        if (resolved.form.status === 'submitted') {
+          res.status(409).json({ error: 'This form has already been submitted.' });
+          return;
+        }
+        next();
+      })
+      .catch(next);
   };
 
   const assetUrl = (token: string, id: number): string => `/api/onboarding/${token}/assets/${id}`;
 
   // --- Public view: meta + prefill contact + answers + assets ---------------
 
-  router.get('/:token', (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.get('/:token', asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
     }
     const { form } = resolved;
-    const submission = getSubmission(form.id);
+    const submission = await getSubmission(form.id);
     if (!submission) {
       res.status(404).json({ error: 'Not found.' });
       return;
@@ -167,22 +170,22 @@ export function createOnboardingRouter(config: AppConfig): Router {
         url: assetUrl(req.params.token, a.id),
       })),
     });
-  });
+  }));
 
-  router.post('/:token/opened', rateLimiter, (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.post('/:token/opened', rateLimiter, asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
     }
-    markOpened(resolved.form.id);
+    await markOpened(resolved.form.id);
     res.json({ ok: true });
-  });
+  }));
 
   // --- Autosave -------------------------------------------------------------
 
-  router.put('/:token/answers', autosaveLimiter, (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.put('/:token/answers', autosaveLimiter, asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
@@ -191,18 +194,18 @@ export function createOnboardingRouter(config: AppConfig): Router {
       res.status(409).json({ error: 'This form has already been submitted.' });
       return;
     }
-    const answers = saveAnswers(resolved.form.id, req.body, { markInProgress: true });
+    const answers = await saveAnswers(resolved.form.id, req.body, { markInProgress: true });
     if (!answers) {
       res.status(400).json({ error: 'The answers could not be saved.' });
       return;
     }
     res.json({ ok: true, saved_at: new Date().toISOString() });
-  });
+  }));
 
   // --- Final submission ------------------------------------------------------
 
-  router.post('/:token/submit', rateLimiter, (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.post('/:token/submit', rateLimiter, asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
@@ -211,7 +214,7 @@ export function createOnboardingRouter(config: AppConfig): Router {
       res.status(409).json({ error: 'This form has already been submitted.' });
       return;
     }
-    const answers = saveAnswers(resolved.form.id, req.body, { markInProgress: true });
+    const answers = await saveAnswers(resolved.form.id, req.body, { markInProgress: true });
     if (!answers) {
       res.status(400).json({ error: 'The answers could not be saved.' });
       return;
@@ -221,9 +224,9 @@ export function createOnboardingRouter(config: AppConfig): Router {
       res.status(400).json({ error: 'A few things still need your attention.', fields: errors });
       return;
     }
-    const flipped = markSubmitted(resolved.form.id);
+    const flipped = await markSubmitted(resolved.form.id);
 
-    const submission = flipped ? getSubmission(resolved.form.id) : null;
+    const submission = flipped ? await getSubmission(resolved.form.id) : null;
     const lead = submission?.lead;
     if (lead) {
       // Fire-and-forget: persistence already succeeded; email failures are logged.
@@ -234,12 +237,12 @@ export function createOnboardingRouter(config: AppConfig): Router {
       message: 'Your requirements have been received. WebWaale will be in touch soon!',
       form_id: resolved.form.id,
     });
-  });
+  }));
 
   // --- Asset upload -----------------------------------------------------------
 
-  router.post('/:token/assets', rateLimiter, tokenGuard, upload.single('file'), uploadErrors, (req: Request, res: Response) => {
-    const resolved = resolveForm(req.params.token);
+  router.post('/:token/assets', rateLimiter, tokenGuard, upload.single('file'), uploadErrors, asyncHandler(async (req: Request, res: Response) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
@@ -253,13 +256,13 @@ export function createOnboardingRouter(config: AppConfig): Router {
       return;
     }
     const kind = req.body?.kind === 'logo' ? 'logo' : 'asset';
-    if (countAssets(resolved.form.id) >= config.maxAssetsPerForm) {
+    if ((await countAssets(resolved.form.id)) >= config.maxAssetsPerForm) {
       res.status(413).json({ error: 'This form already has the maximum number of files.' });
       return;
     }
     try {
-      const stored = storeUpload(config.uploadsDir, resolved.form.id, req.file.buffer, req.file.originalname ?? 'file');
-      const asset = addAsset(resolved.form.id, {
+      const stored = await storeUpload(store, resolved.form.id, req.file.buffer, req.file.originalname ?? 'file');
+      const asset = await addAsset(resolved.form.id, {
         kind,
         originalName: stored.originalName,
         storedName: stored.storedName,
@@ -282,10 +285,10 @@ export function createOnboardingRouter(config: AppConfig): Router {
         res.status(500).json({ error: 'The file could not be stored. Please try again.' });
       });
     }
-  });
+  }));
 
-  router.delete('/:token/assets/:assetId', rateLimiter, (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.delete('/:token/assets/:assetId', rateLimiter, asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
@@ -295,18 +298,19 @@ export function createOnboardingRouter(config: AppConfig): Router {
       res.status(400).json({ error: 'Invalid asset id.' });
       return;
     }
-    const removed = deleteAsset(resolved.form.id, assetId, config.uploadsDir);
+    const removed = await deleteAsset(resolved.form.id, assetId);
     if (!removed) {
       res.status(404).json({ error: 'Asset not found.' });
       return;
     }
+    await store.delete(resolved.form.id, removed.stored_name);
     res.json({ ok: true, removed: removed.id });
-  });
+  }));
 
   // --- Serve a stored asset (token-authenticated) ---------------------------
 
-  router.get('/:token/assets/:assetId', (req, res) => {
-    const resolved = resolveForm(req.params.token);
+  router.get('/:token/assets/:assetId', asyncHandler(async (req, res) => {
+    const resolved = await resolveForm(req.params.token);
     if (!resolved.form) {
       respondTokenProblem(res, resolved.problem);
       return;
@@ -316,13 +320,15 @@ export function createOnboardingRouter(config: AppConfig): Router {
       res.status(400).json({ error: 'Invalid asset id.' });
       return;
     }
-    const asset = listAssets(resolved.form.id).find((a) => a.id === assetId);
+    const asset = (await listAssets(resolved.form.id)).find((a) => a.id === assetId);
     if (!asset) {
       res.status(404).json({ error: 'Asset not found.' });
       return;
     }
-    const filePath = path.join(config.uploadsDir, String(resolved.form.id), path.basename(asset.stored_name));
-    if (!fs.existsSync(filePath)) {
+    let data: Buffer;
+    try {
+      data = await store.get(resolved.form.id, asset.stored_name);
+    } catch {
       res.status(404).json({ error: 'Asset file is missing.' });
       return;
     }
@@ -334,12 +340,8 @@ export function createOnboardingRouter(config: AppConfig): Router {
       const safeName = asset.original_name.replace(/[^\w.\- ]/g, '_').slice(0, 120) || 'download';
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     }
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).json({ error: 'Could not read the file.' });
-    });
-    stream.pipe(res);
-  });
+    res.send(data);
+  }));
 
   return router;
 }

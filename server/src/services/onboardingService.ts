@@ -1,8 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
-import type { SQLInputValue } from 'node:sqlite';
-import { getDb } from '../db.js';
+import { getDb, type SQLInputValue } from '../db.js';
 import {
   ONBOARDING_PACKAGES,
   ONBOARDING_STATUSES,
@@ -157,14 +154,14 @@ export interface CreatedOnboardingForm {
  * of the raw token + the full public link. Throws (code 'FORM_EXISTS') when
  * the lead already has a form.
  */
-export function createOnboardingForm(
+export async function createOnboardingForm(
   leadId: number,
   options: CreateOnboardingFormOptions,
   publicUrl: string,
   authSecret: string,
-): CreatedOnboardingForm {
+): Promise<CreatedOnboardingForm> {
   const db = getDb();
-  const existing = getFormByLeadId(leadId);
+  const existing = await getFormByLeadId(leadId);
   if (existing) {
     const err = new Error('This lead already has an onboarding form.') as Error & { code?: string };
     err.code = 'FORM_EXISTS';
@@ -179,41 +176,40 @@ export function createOnboardingForm(
   const expiresAt =
     ttlDays > 0 ? new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000).toISOString() : null;
 
-  const result = db
-    .prepare(
-      `INSERT INTO onboarding_forms (lead_id, token_hash, token_prefix, token_cipher, status, package, answers_json, expires_at)
-       VALUES (?, ?, ?, ?, 'not_sent', ?, '{}', ?)`,
-    )
-    .run(
-      leadId,
-      tokenHash,
-      token.slice(0, 8),
-      encryptToken(token, authSecret),
-      pkg,
-      expiresAt,
-    );
-  const form = getFormById(Number(result.lastInsertRowid));
+  const result = await db.run(
+    `INSERT INTO onboarding_forms (lead_id, token_hash, token_prefix, token_cipher, status, package, answers_json, expires_at)
+     VALUES (?, ?, ?, ?, 'not_sent', ?, '{}', ?)`,
+    leadId,
+    tokenHash,
+    token.slice(0, 8),
+    encryptToken(token, authSecret),
+    pkg,
+    expiresAt,
+  );
+  const form = await getFormById(Number(result.lastInsertRowid));
   if (!form) throw new Error('Failed to read back the created onboarding form.');
   return { form, token, link: `${publicUrl.replace(/\/+$/, '')}/onboarding/${token}` };
 }
 
-export function getFormById(id: number): OnboardingFormRow | null {
-  const row = getDb().prepare(`SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE id = ?`).get(id);
-  return (row as unknown as OnboardingFormRow | undefined) ?? null;
+export async function getFormById(id: number): Promise<OnboardingFormRow | null> {
+  const row = await getDb().get<OnboardingFormRow>(`SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE id = ?`, id);
+  return row ?? null;
 }
 
-export function getFormByToken(token: string): OnboardingFormRow | null {
-  const row = getDb()
-    .prepare(`SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE token_hash = ?`)
-    .get(hashToken(token));
-  return (row as unknown as OnboardingFormRow | undefined) ?? null;
+export async function getFormByToken(token: string): Promise<OnboardingFormRow | null> {
+  const row = await getDb().get<OnboardingFormRow>(
+    `SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE token_hash = ?`,
+    hashToken(token),
+  );
+  return row ?? null;
 }
 
-export function getFormByLeadId(leadId: number): OnboardingFormView | null {
-  const row = getDb()
-    .prepare(`SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE lead_id = ? ORDER BY id DESC LIMIT 1`)
-    .get(leadId);
-  return row ? rowToView(row as unknown as OnboardingFormRow) : null;
+export async function getFormByLeadId(leadId: number): Promise<OnboardingFormView | null> {
+  const row = await getDb().get<OnboardingFormRow>(
+    `SELECT ${FORM_COLUMNS} FROM onboarding_forms WHERE lead_id = ? ORDER BY id DESC LIMIT 1`,
+    leadId,
+  );
+  return row ? rowToView(row) : null;
 }
 
 export interface ListFormsOptions {
@@ -222,7 +218,7 @@ export interface ListFormsOptions {
 }
 
 /** Lists forms (without the answers blob) for admin tables. */
-export function listForms(options: ListFormsOptions = {}): OnboardingFormView[] {
+export async function listForms(options: ListFormsOptions = {}): Promise<OnboardingFormView[]> {
   const db = getDb();
   const where: string[] = [];
   const params: SQLInputValue[] = [];
@@ -235,11 +231,10 @@ export function listForms(options: ListFormsOptions = {}): OnboardingFormView[] 
     params.push(options.status);
   }
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const rows = db
-    .prepare(
-      `SELECT ${FORM_COLUMNS} FROM onboarding_forms ${whereSql} ORDER BY created_at DESC, id DESC`,
-    )
-    .all(...params) as unknown as OnboardingFormRow[];
+  const rows = await db.all<OnboardingFormRow>(
+    `SELECT ${FORM_COLUMNS} FROM onboarding_forms ${whereSql} ORDER BY created_at DESC, id DESC`,
+    ...params,
+  );
   return rows.map(rowToView);
 }
 
@@ -265,15 +260,14 @@ export interface OnboardingSubmission {
 }
 
 /** Full view used by the admin: form, linked lead, assets, parsed answers. */
-export function getSubmission(formId: number): OnboardingSubmission | null {
-  const form = getFormById(formId);
+export async function getSubmission(formId: number): Promise<OnboardingSubmission | null> {
+  const form = await getFormById(formId);
   if (!form) return null;
-  const lead = getDb()
-    .prepare('SELECT * FROM enquiries WHERE id = ?')
-    .get(form.lead_id) as EnquiryRow | undefined;
-  const assets = getDb()
-    .prepare('SELECT * FROM onboarding_assets WHERE form_id = ? ORDER BY id ASC')
-    .all(formId) as unknown as OnboardingAssetRow[];
+  const lead = await getDb().get<EnquiryRow>('SELECT * FROM enquiries WHERE id = ?', form.lead_id);
+  const assets = await getDb().all<OnboardingAssetRow>(
+    'SELECT * FROM onboarding_assets WHERE form_id = ? ORDER BY id ASC',
+    formId,
+  );
   return { form: rowToView(form), lead: lead ?? null, assets };
 }
 
@@ -283,7 +277,7 @@ export interface OnboardingFormUpdate {
   expiresAt?: string | null;
 }
 
-export function updateForm(formId: number, update: OnboardingFormUpdate): OnboardingFormRow | null {
+export async function updateForm(formId: number, update: OnboardingFormUpdate): Promise<OnboardingFormRow | null> {
   const db = getDb();
   const sets: string[] = [];
   const params: SQLInputValue[] = [];
@@ -308,22 +302,21 @@ export function updateForm(formId: number, update: OnboardingFormUpdate): Onboar
   }
   if (sets.length === 0) return getFormById(formId);
   sets.push("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
-  const result = db.prepare(`UPDATE onboarding_forms SET ${sets.join(', ')} WHERE id = ?`).run(...params, formId);
-  if (Number(result.changes) === 0) return null;
+  const result = await db.run(`UPDATE onboarding_forms SET ${sets.join(', ')} WHERE id = ?`, ...params, formId);
+  if (result.changes === 0) return null;
   return getFormById(formId);
 }
 
-export function revokeForm(formId: number): OnboardingFormRow | null {
+export async function revokeForm(formId: number): Promise<OnboardingFormRow | null> {
   const db = getDb();
-  const result = db
-    .prepare(
-      `UPDATE onboarding_forms
-       SET status = 'revoked', revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ?`,
-    )
-    .run(formId);
-  if (Number(result.changes) === 0) return null;
+  const result = await db.run(
+    `UPDATE onboarding_forms
+     SET status = 'revoked', revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE id = ?`,
+    formId,
+  );
+  if (result.changes === 0) return null;
   return getFormById(formId);
 }
 
@@ -331,15 +324,15 @@ export function revokeForm(formId: number): OnboardingFormRow | null {
  * Persists autosaved/submitted answers. Returns the fresh parsed answers, or
  * null when the payload could not be sanitized.
  */
-export function saveAnswers(
+export async function saveAnswers(
   formId: number,
   input: unknown,
   { markInProgress }: { markInProgress: boolean },
-): OnboardingAnswers | null {
+): Promise<OnboardingAnswers | null> {
   const sanitized = sanitizeOnboardingAnswers(input);
   if (!sanitized) return null;
   const db = getDb();
-  const form = getFormById(formId);
+  const form = await getFormById(formId);
   if (!form) return null;
 
   const pkg = sanitized.package || form.package;
@@ -347,53 +340,60 @@ export function saveAnswers(
     markInProgress && (form.status === 'not_sent' || form.status === 'sent' || form.status === 'opened')
       ? 'in_progress'
       : form.status;
-  db.prepare(
+  await db.run(
     `UPDATE onboarding_forms
      SET answers_json = ?, package = ?, status = ?,
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
      WHERE id = ?`,
-  ).run(JSON.stringify(sanitized), pkg, status, formId);
+    JSON.stringify(sanitized),
+    pkg,
+    status,
+    formId,
+  );
   return sanitized;
 }
 
-export function markOpened(formId: number): void {
-  getDb()
-    .prepare(
-      `UPDATE onboarding_forms
-       SET opened_at = COALESCE(opened_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-           status = CASE WHEN status IN ('not_sent', 'sent') THEN 'opened' ELSE status END,
-           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ?`,
-    )
-    .run(formId);
+export async function markOpened(formId: number): Promise<void> {
+  await getDb().run(
+    `UPDATE onboarding_forms
+     SET opened_at = COALESCE(opened_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         status = CASE WHEN status IN ('not_sent', 'sent') THEN 'opened' ELSE status END,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE id = ?`,
+    formId,
+  );
 }
 
 /**
  * Marks a form submitted. Returns true only when this call actually flipped
  * the status — guards the double-submit race so the notification fires once.
  */
-export function markSubmitted(formId: number): boolean {
-  const result = getDb()
-    .prepare(
-      `UPDATE onboarding_forms
-       SET status = 'submitted', submitted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? AND status != 'submitted'`,
-    )
-    .run(formId);
-  return Number(result.changes) > 0;
+export async function markSubmitted(formId: number): Promise<boolean> {
+  const result = await getDb().run(
+    `UPDATE onboarding_forms
+     SET status = 'submitted', submitted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE id = ? AND status != 'submitted'`,
+    formId,
+  );
+  return result.changes > 0;
 }
 
 // --- Assets ----------------------------------------------------------------
 
-export function listAssets(formId: number): OnboardingAssetRow[] {
-  return getDb()
-    .prepare('SELECT * FROM onboarding_assets WHERE form_id = ? ORDER BY id ASC')
-    .all(formId) as unknown as OnboardingAssetRow[];
+export async function listAssets(formId: number): Promise<OnboardingAssetRow[]> {
+  return getDb().all<OnboardingAssetRow>(
+    'SELECT * FROM onboarding_assets WHERE form_id = ? ORDER BY id ASC',
+    formId,
+  );
 }
 
-export function countAssets(formId: number): number {
-  return (getDb().prepare('SELECT COUNT(*) AS c FROM onboarding_assets WHERE form_id = ?').get(formId) as { c: number }).c;
+export async function countAssets(formId: number): Promise<number> {
+  const row = await getDb().get<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM onboarding_assets WHERE form_id = ?',
+    formId,
+  );
+  return row?.c ?? 0;
 }
 
 export interface NewAsset {
@@ -404,31 +404,35 @@ export interface NewAsset {
   size: number;
 }
 
-export function addAsset(formId: number, asset: NewAsset): OnboardingAssetRow {
+export async function addAsset(formId: number, asset: NewAsset): Promise<OnboardingAssetRow> {
   const db = getDb();
-  const result = db
-    .prepare(
-      `INSERT INTO onboarding_assets (form_id, kind, original_name, stored_name, mime, size)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .run(formId, asset.kind, asset.originalName, asset.storedName, asset.mime, asset.size);
-  const row = db
-    .prepare('SELECT * FROM onboarding_assets WHERE id = ?')
-    .get(Number(result.lastInsertRowid)) as unknown as OnboardingAssetRow;
+  const result = await db.run(
+    `INSERT INTO onboarding_assets (form_id, kind, original_name, stored_name, mime, size)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    formId,
+    asset.kind,
+    asset.originalName,
+    asset.storedName,
+    asset.mime,
+    asset.size,
+  );
+  const row = await db.get<OnboardingAssetRow>('SELECT * FROM onboarding_assets WHERE id = ?', Number(result.lastInsertRowid));
+  if (!row) throw new Error('Failed to read back the created asset.');
   return row;
 }
 
-/** Deletes an asset row + its file from disk. Returns the deleted row. */
-export function deleteAsset(formId: number, assetId: number, uploadsDir: string): OnboardingAssetRow | null {
+/**
+ * Removes an asset row (scoped to the form). The caller is responsible for
+ * deleting the stored bytes via the UploadStore. Returns the deleted row.
+ */
+export async function deleteAsset(formId: number, assetId: number): Promise<OnboardingAssetRow | null> {
   const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM onboarding_assets WHERE id = ? AND form_id = ?')
-    .get(assetId, formId) as OnboardingAssetRow | undefined;
+  const row = await db.get<OnboardingAssetRow>(
+    'SELECT * FROM onboarding_assets WHERE id = ? AND form_id = ?',
+    assetId,
+    formId,
+  );
   if (!row) return null;
-  db.prepare('DELETE FROM onboarding_assets WHERE id = ?').run(assetId);
-  const filePath = path.join(uploadsDir, String(formId), row.stored_name);
-  fs.rm(filePath, { force: true }, () => {
-    /* best-effort cleanup */
-  });
+  await db.run('DELETE FROM onboarding_assets WHERE id = ?', assetId);
   return row;
 }

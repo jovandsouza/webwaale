@@ -72,7 +72,7 @@ export function generateDraftReply(lead: EnquiryRow, mode: AiMode): { content: s
  * Persists a draft reply on the lead's conversation log. Drafts are never
  * sent; they exist for human review, matching DRAFT / APPROVAL mode.
  */
-export function createDraftMessage(lead: EnquiryRow, mode: AiMode): MessageRow {
+export async function createDraftMessage(lead: EnquiryRow, mode: AiMode): Promise<MessageRow> {
   const { content } = generateDraftReply(lead, mode);
   return addMessage(lead.id, {
     channel: 'email',

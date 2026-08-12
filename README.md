@@ -20,7 +20,7 @@ conversations.
 | --------- | ------------------------------------------------------------------- |
 | Frontend  | React 18 + Vite 5 + TypeScript, React Router, lucide-react icons    |
 | Backend   | Node.js + Express 4 + TypeScript                                    |
-| Database  | SQLite via Node's built-in `node:sqlite` driver (no native builds)  |
+| Database  | SQLite (local `file:` in dev/tests; hosted **Turso** `libsql://` in production) via `@libsql/client` |
 | Email     | Nodemailer (SMTP) behind a provider abstraction (`IMPLEMENTED` log mode / `CONFIGURED` SMTP) |
 | Testing   | Backend: `node:test` + supertest · Frontend: Vitest + Testing Library |
 | Fonts     | Self-hosted variable fonts (Fraunces + Manrope) — zero external requests |
@@ -93,9 +93,16 @@ with comments. Key ones:
 
 ## Database
 
-SQLite at `server/data/webwaale.db` (auto-created, Git-ignored). Schema is managed by
+SQLite at `server/data/webwaale.db` locally (auto-created, Git-ignored). Schema is managed by
 versioned migrations in `server/src/db.ts` — a fresh checkout initializes itself and
 existing databases upgrade in place. `PRAGMA journal_mode = WAL` is enabled.
+
+The database layer is an **async wrapper over `@libsql/client`** with one code path:
+- Local dev / tests → a plain `file:` SQLite file (same as before).
+- Production → a hosted **Turso** database (`TURSO_URL` + `TURSO_AUTH_TOKEN`), which keeps
+  the data safe on hosts with ephemeral filesystems (Render free tier).
+Uploaded assets follow the same pattern via the upload store: local disk in dev, **Cloudflare
+R2** in production when `R2_*` is configured.
 
 **Tables**
 
@@ -446,17 +453,20 @@ this scale; keep `server/data/` on persistent storage.
 6. An AI provider key if AI drafting should use a real LLM
 7. Replace the SVG social preview with a PNG/JPG `og-image` (1200×630) for WhatsApp/Facebook
 
-## Deploy to Zeabur (free, ~15 minutes)
+## Deploy to Render (free, ~15 minutes)
 
-WebWaale is a single Node process that serves both the built client and the API, so one
-free deployment on **Zeabur** runs the whole product — including the onboarding system.
-Zeabur's free tier includes a **persistent volume** (SQLite must live on real disk, not an
-ephemeral filesystem) and HTTPS out of the box.
+WebWaale is a single Node process that serves both the built client and the API, so one free
+deployment on **Render** runs the whole product. Because Render's free tier has an
+**ephemeral filesystem** (local files are wiped on restart/redeploy), the app uses hosted
+storage for everything that must persist:
 
-> Why not Render/Koyeb/Railway free tiers? They give free web services **ephemeral disks**
-> — the SQLite database would be wiped on every restart/redeploy. Zeabur's free persistent
-> volume (1 GB) is exactly what SQLite + uploaded assets need. (If you'd rather run your own
-> VPS, Oracle Cloud "Always Free" ARM is the long-term option.)
+| Persisted data | Free production option | Why |
+| --- | --- | --- |
+| Leads + onboarding submissions + answers | **Turso** (hosted SQLite, `libsql://`) | Same SQLite SQL, free tier, data survives restarts |
+| Uploaded logos/assets | **Cloudflare R2** (10 GB, no egress fees) | S3-compatible object storage, data survives restarts |
+
+Local dev/tests still use the plain `file:` database and disk uploads — nothing changes
+locally. The server refuses to boot in production without strong `ADMIN_PASSWORD`/`AUTH_SECRET`.
 
 ### 1. Push the project to GitHub
 
@@ -470,50 +480,49 @@ git remote add origin git@github.com:<you>/webwaale.git
 git push -u origin main
 ```
 
-### 2. Create the project on Zeabur
+### 2. Create the free storage
 
-1. Sign up at https://zeabur.com (GitHub login, no credit card).
-2. Create a new project → **Deploy from GitHub** → pick the `webwaale` repo.
-3. Zeabur detects the `Dockerfile` automatically and builds it.
-4. After the build, your app appears with a URL like `https://webwaale-xxxx.zeabur.app`.
+1. **Turso** — sign up at https://turso.tech, then create a database:
+   ```bash
+   npm i -g @libsql/cli  # or use the turso CLI
+   turso auth login
+   turso db create webwaale
+   turso db show webwaale --url       # → TURSO_URL (libsql://...)
+   turso db tokens create webwaale    # → TURSO_AUTH_TOKEN
+   ```
+2. **Cloudflare R2** — sign up at https://dash.cloudflare.com → R2 → create a bucket.
+   Generate an API token with "Object Read & Write" on that bucket (Account ID, Access Key ID,
+   Secret Access Key are shown there).
 
-### 3. Set environment variables
+### 3. Deploy the web service on Render
 
-Open **Variables** in Zeabur and add every value from `.env.production.example` (in the
-repo root). At minimum:
+1. https://render.com → New → **Web Service** → connect the GitHub repo.
+2. Render detects the `Dockerfile`. Choose the **Free** plan.
+3. Add the environment variables from `.env.production.example` — at minimum:
+   `NODE_ENV`, `ADMIN_PASSWORD`, `AUTH_SECRET`, `PUBLIC_URL`, `TURSO_URL`,
+   `TURSO_AUTH_TOKEN`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
+   `R2_BUCKET`, plus the existing `SMTP_*` values for email.
+4. Deploy. You get a URL like `https://webwaale.onrender.com`.
 
-| Variable | Value |
-| --- | --- |
-| `NODE_ENV` | `production` |
-| `ADMIN_PASSWORD` | a strong password (server refuses to boot with the dev default) |
-| `AUTH_SECRET` | a long random string (server refuses to boot with the dev default) |
-| `PUBLIC_URL` | `https://<your-app>.zeabur.app` (or your custom domain later) |
-| `SMTP_PASSWORD` | your Gmail App Password (same as local) |
-| `ONBOARDING_NOTIFY_EMAIL` | `jovandsouza5@gmail.com` |
+> Free-tier notes: the service **spins down after ~15 minutes idle** and takes ~30-50 s to
+> wake on the next request. Data is never lost (it lives in Turso/R2). Upgrade to the $7/mo
+> Starter plan later for always-on + a persistent disk if you want the local-file stack.
 
-`DB_PATH` and `UPLOADS_DIR` already point at `/data/...` in the image.
+### 4. Verify
 
-### 4. Attach persistent storage
+- `https://<your-app>.onrender.com` loads the site; `/api/health` returns `{"database":"connected"}`.
+- `/admin` logs in with your `ADMIN_PASSWORD`.
+- Create an onboarding form for a lead, send the invite, and open the private link —
+  submissions and uploads persist across redeploys and spin-downs.
 
-In Zeabur, open your service → **Storage** → create a volume, **mount it at `/data`**,
-size `1 GB`. This is where the SQLite database and every uploaded logo/asset live, so it
-survives redeploys and restarts.
+### 5. Custom domain (optional)
 
-### 5. Verify
-
-- Visit `https://<your-app>.zeabur.app` — the marketing site loads.
-- `https://<your-app>.zeabur.app/admin` — log in with your `ADMIN_PASSWORD`.
-- Create an onboarding form for a lead, send the invite, and confirm the link opens.
-- The onboarding page sets `noindex` so search engines never index it.
-
-### 6. Custom domain (optional)
-
-Add a custom domain (e.g. `webwaale.in`) in the Zeabur dashboard and point a DNS
-CNAME/A record at it; Zeabur provisions HTTPS automatically. Then update `PUBLIC_URL`.
+Add a custom domain (e.g. `webwaale.in`) under Render → Settings → Custom Domain (free TLS).
+Then update `PUBLIC_URL`.
 
 ### Updating the app
 
-Push a new commit to GitHub — Zeabur rebuilds and redeploys. The `/data` volume is kept.
+Push a new commit to GitHub — Render rebuilds and redeploys. Turso and R2 keep all data.
 
 ## Known limitations
 

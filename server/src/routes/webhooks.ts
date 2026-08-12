@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import type { AppConfig } from '../config.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { handleInboundWhatsAppMessages, verifyWebhookSignature } from '../services/whatsappService.js';
 import { processInboundEmail } from '../services/inboundEmailService.js';
 
@@ -53,7 +54,7 @@ export function createWebhooksRouter(config: AppConfig): Router {
    * digest of the raw body using the shared secret. Payload shape (provider
    * agnostic): { from, fromName?, subject?, body, externalMessageId? }.
    */
-  router.post('/email', (req: RawBodyRequest, res: Response) => {
+  router.post('/email', asyncHandler(async (req: RawBodyRequest, res: Response) => {
     if (!config.emailWebhookSecret) {
       res.status(501).json({
         error:
@@ -81,7 +82,7 @@ export function createWebhooksRouter(config: AppConfig): Router {
     }
 
     try {
-      const result = processInboundEmail(config, {
+      const result = await processInboundEmail(config, {
         from,
         fromName: typeof body.fromName === 'string' ? body.fromName : undefined,
         subject: typeof body.subject === 'string' ? body.subject : '',
@@ -99,9 +100,9 @@ export function createWebhooksRouter(config: AppConfig): Router {
       console.error('[webhooks] failed to process inbound email:', err instanceof Error ? err.message : err);
       res.status(400).json({ error: 'Failed to process the email.' });
     }
-  });
+  }));
 
-  router.post('/whatsapp', (req: RawBodyRequest, res: Response) => {
+  router.post('/whatsapp', asyncHandler(async (req: RawBodyRequest, res: Response) => {
     if (!config.whatsappWebhookSecret) {
       res.status(501).json({
         error:
@@ -118,13 +119,13 @@ export function createWebhooksRouter(config: AppConfig): Router {
     }
 
     try {
-      const result = handleInboundWhatsAppMessages(req.body);
+      const result = await handleInboundWhatsAppMessages(req.body);
       res.status(200).json({ received: result.received });
     } catch (err) {
       console.error('[webhooks] failed to process WhatsApp payload:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'Failed to process the message.' });
     }
-  });
+  }));
 
   return router;
 }

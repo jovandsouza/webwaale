@@ -15,6 +15,19 @@ import { resetRateLimitBuckets } from '../src/middleware/rateLimit.js';
  * api.test.ts.
  */
 
+/** Removes the temp dir with retries — on Windows the just-closed DB
+ * file can still be locked for a few ms. */
+async function rmDirRetry(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webwaale-onboarding-test-'));
 const dbFile = path.join(tmpDir, 'test.db');
 const uploadsDir = path.join(tmpDir, 'uploads');
@@ -35,15 +48,15 @@ const config = loadConfig({
 
 let app: Express;
 
-before(() => {
-  initDb(config.dbPath);
+before(async () => {
+  await initDb(config.dbUrl);
   app = createApp(config);
 });
 
-after(() => {
+after(async () => {
   resetRateLimitBuckets();
-  closeDb();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await closeDb();
+  await rmDirRetry(tmpDir);
 });
 
 const validEnquiry = {
@@ -141,9 +154,10 @@ describe('onboarding forms — admin creation', () => {
     assert.match(created.link, /^http:\/\/localhost:4000\/onboarding\/[A-Za-z0-9_-]{20,}$/);
     assert.equal(created.token.length, 43);
     // The raw token must NOT be stored in the database.
-    const row = getDb()
-      .prepare('SELECT token_hash, token_cipher, token_prefix FROM onboarding_forms WHERE id = ?')
-      .get(created.form_id) as { token_hash: string; token_cipher: string; token_prefix: string };
+    const row = (await getDb().get(
+      'SELECT token_hash, token_cipher, token_prefix FROM onboarding_forms WHERE id = ?',
+      created.form_id,
+    )) as { token_hash: string; token_cipher: string; token_prefix: string };
     assert.ok(row.token_hash, 'hash is stored');
     assert.ok(row.token_cipher, 'encrypted copy is stored');
     assert.ok(!JSON.stringify(row).includes(created.token), 'raw token must never be stored');
@@ -196,7 +210,7 @@ describe('onboarding form — public token access', () => {
     const { token, form_id } = await createForm(leadId);
     const res = await request(app).post(`/api/onboarding/${token}/opened`).send({});
     assert.equal(res.status, 200);
-    const row = getDb().prepare('SELECT status, opened_at FROM onboarding_forms WHERE id = ?').get(form_id) as {
+    const row = (await getDb().get('SELECT status, opened_at FROM onboarding_forms WHERE id = ?', form_id)) as {
       status: string;
       opened_at: string | null;
     };
@@ -218,7 +232,7 @@ describe('onboarding autosave', () => {
       });
     assert.equal(res.status, 200);
 
-    const row = getDb().prepare('SELECT status, answers_json FROM onboarding_forms WHERE id = ?').get(form_id) as {
+    const row = (await getDb().get('SELECT status, answers_json FROM onboarding_forms WHERE id = ?', form_id)) as {
       status: string;
       answers_json: string;
     };
@@ -279,7 +293,7 @@ describe('onboarding submission', () => {
     const res = await request(app).post(`/api/onboarding/${token}/submit`).send(completeAnswers);
     assert.equal(res.status, 201, JSON.stringify(res.body));
 
-    const row = getDb().prepare('SELECT status, submitted_at FROM onboarding_forms WHERE id = ?').get(form_id) as {
+    const row = (await getDb().get('SELECT status, submitted_at FROM onboarding_forms WHERE id = ?', form_id)) as {
       status: string;
       submitted_at: string | null;
     };
@@ -319,9 +333,9 @@ describe('onboarding asset uploads', () => {
     const asset = res.body.asset as { id: number; url: string; original_name: string };
 
     // Stored file exists under a random name — never the client filename.
-    const stored = getDb()
-      .prepare('SELECT stored_name FROM onboarding_assets WHERE id = ?')
-      .get(asset.id) as { stored_name: string };
+    const stored = (await getDb().get('SELECT stored_name FROM onboarding_assets WHERE id = ?', asset.id)) as {
+      stored_name: string;
+    };
     assert.ok(!stored.stored_name.includes('logo'), 'storage name must be random');
     const onDisk = path.join(uploadsDir, String(form_id), stored.stored_name);
     assert.ok(fs.existsSync(onDisk));
@@ -400,7 +414,7 @@ describe('onboarding asset uploads', () => {
       .field('kind', 'asset')
       .attach('file', pngBytes, { filename: '../../../../etc/passwd.png', contentType: 'image/png' });
     assert.equal(res.status, 201, JSON.stringify(res.body));
-    const row = getDb().prepare('SELECT original_name FROM onboarding_assets WHERE form_id = ?').get(form_id) as {
+    const row = (await getDb().get('SELECT original_name FROM onboarding_assets WHERE form_id = ?', form_id)) as {
       original_name: string;
     };
     assert.ok(!row.original_name.includes('..'), 'original name is basename-only');
@@ -424,9 +438,7 @@ describe('onboarding token lifecycle', () => {
   it('rejects an expired token with 410', async () => {
     const leadId = await createLead();
     const { token, form_id } = await createForm(leadId, 'growth', 30);
-    getDb()
-      .prepare("UPDATE onboarding_forms SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")
-      .run(form_id);
+    await getDb().run("UPDATE onboarding_forms SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?", form_id);
     const res = await request(app).get(`/api/onboarding/${token}`);
     assert.equal(res.status, 410);
     assert.equal(res.body.code, 'expired');

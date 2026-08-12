@@ -42,8 +42,18 @@ export interface EmailConfig {
 export interface AppConfig {
   env: string;
   port: number;
-  /** Absolute path to the SQLite database file. */
+  /**
+   * Absolute path to the local SQLite database file (used by local dev and
+   * tests; kept for logging/backup tooling).
+   */
   dbPath: string;
+  /**
+   * Connection URL for the database driver: a local `file:` URL in dev/tests,
+   * or a hosted `libsql://` Turso URL in production. This is what initDb uses.
+   */
+  dbUrl: string;
+  /** Turso auth token — required only when dbUrl is a remote libsql:// URL. */
+  tursoAuthToken: string;
   /** Allowed browser origins for CORS. */
   clientOrigins: string[];
   /** Dev-only admin password. Never commit a real one. */
@@ -93,7 +103,20 @@ export interface AppConfig {
    * dedicated onboarding inbox required by the business workflow.
    */
   onboardingNotifyEmail: string;
-  /** Absolute path where client-uploaded assets are stored on disk. */
+  /**
+   * Where client-uploaded assets are stored: 'disk' (local filesystem — dev/
+   * tests) or 'r2' (Cloudflare R2 object storage — production on ephemeral
+   * hosts like Render free).
+   */
+  uploadsProvider: 'disk' | 'r2';
+  /** Cloudflare R2 credentials (only used when uploadsProvider is 'r2'). */
+  r2: {
+    accountId: string;
+    accessKeyId: string;
+    secretAccessKey: string;
+    bucket: string;
+  };
+  /** Absolute path where disk-backed uploads are stored (dev/tests). */
   uploadsDir: string;
   /** Max size of a single uploaded asset, in bytes. */
   maxUploadBytes: number;
@@ -140,14 +163,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const emailProvider = (env.EMAIL_PROVIDER ?? 'log').toLowerCase();
   const smtpPort = Number(env.SMTP_PORT ?? 587);
 
+  const dbPath = env.DB_PATH
+    ? path.isAbsolute(env.DB_PATH)
+      ? env.DB_PATH
+      : path.resolve(serverRoot, env.DB_PATH)
+    : path.join(serverRoot, 'data', 'webwaale.db');
+
+  const r2AccountId = env.R2_ACCOUNT_ID ?? '';
+  const r2AccessKeyId = env.R2_ACCESS_KEY_ID ?? '';
+  const r2SecretAccessKey = env.R2_SECRET_ACCESS_KEY ?? '';
+  const r2Bucket = env.R2_BUCKET ?? '';
+
   return {
     env: env.NODE_ENV ?? 'development',
     port: Number.isInteger(port) && port > 0 ? port : 4000,
-    dbPath: env.DB_PATH
-      ? path.isAbsolute(env.DB_PATH)
-        ? env.DB_PATH
-        : path.resolve(serverRoot, env.DB_PATH)
-      : path.join(serverRoot, 'data', 'webwaale.db'),
+    dbPath,
+    dbUrl: env.TURSO_URL ?? dbPath,
+    tursoAuthToken: env.TURSO_AUTH_TOKEN ?? '',
     clientOrigins: (env.CLIENT_ORIGIN ?? 'http://localhost:5173')
       .split(',')
       .map((s) => s.trim())
@@ -178,6 +210,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     emailWebhookSecret: env.EMAIL_WEBHOOK_SECRET ?? '',
     onboardingTokenTtlDays: intEnv(env, 'ONBOARDING_TOKEN_TTL_DAYS', 30),
     onboardingNotifyEmail: env.ONBOARDING_NOTIFY_EMAIL ?? 'jovandsouza5@gmail.com',
+    uploadsProvider:
+      r2AccountId && r2AccessKeyId && r2SecretAccessKey && r2Bucket ? 'r2' : 'disk',
+    r2: {
+      accountId: r2AccountId,
+      accessKeyId: r2AccessKeyId,
+      secretAccessKey: r2SecretAccessKey,
+      bucket: r2Bucket,
+    },
     uploadsDir: env.UPLOADS_DIR
       ? path.resolve(env.UPLOADS_DIR)
       : path.join(serverRoot, 'data', 'uploads'),

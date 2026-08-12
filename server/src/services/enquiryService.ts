@@ -1,5 +1,4 @@
-import type { SQLInputValue } from 'node:sqlite';
-import { getDb } from '../db.js';
+import { getDb, type SQLInputValue } from '../db.js';
 import type { EnquiryInput, EnquiryStatus } from '../validation/enquiryValidation.js';
 
 export interface EnquiryRow {
@@ -47,56 +46,55 @@ export type StatusCounts = Record<EnquiryStatus | 'total', number>;
 const SELECT_COLUMNS =
   'id, name, business_name, email, phone, business_type, package, message, source, notes, utm, status, created_at, updated_at';
 
-export function createEnquiry(input: EnquiryInput): EnquiryRow {
+export async function createEnquiry(input: EnquiryInput): Promise<EnquiryRow> {
   const db = getDb();
   const utm = [input.utm_source, input.utm_medium, input.utm_campaign]
     .filter((v): v is string => Boolean(v))
     .join('|');
-  const result = db
-    .prepare(
-      `INSERT INTO enquiries (name, business_name, email, phone, business_type, package, message, source, utm, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
-    )
-    .run(
-      input.name,
-      input.business_name,
-      input.email,
-      input.phone,
-      input.business_type,
-      input.package,
-      input.message,
-      input.source ?? 'website',
-      utm,
-    );
-  const created = getEnquiryById(Number(result.lastInsertRowid));
+  const result = await db.run(
+    `INSERT INTO enquiries (name, business_name, email, phone, business_type, package, message, source, utm, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
+    input.name,
+    input.business_name,
+    input.email,
+    input.phone,
+    input.business_type,
+    input.package,
+    input.message,
+    input.source ?? 'website',
+    utm,
+  );
+  const created = await getEnquiryById(Number(result.lastInsertRowid));
   if (!created) {
     throw new Error('Failed to read back the created enquiry.');
   }
   return created;
 }
 
-export function getEnquiryById(id: number): EnquiryRow | null {
-  const row = getDb().prepare(`SELECT ${SELECT_COLUMNS} FROM enquiries WHERE id = ?`).get(id);
-  return (row as EnquiryRow | undefined) ?? null;
+export async function getEnquiryById(id: number): Promise<EnquiryRow | null> {
+  const row = await getDb().get<EnquiryRow>(`SELECT ${SELECT_COLUMNS} FROM enquiries WHERE id = ?`, id);
+  return row ?? null;
 }
 
 /** Looks up a lead by exact (normalized) phone number — used by WhatsApp inbound. */
-export function findLeadByPhone(phone: string): EnquiryRow | null {
-  const row = getDb()
-    .prepare(`SELECT ${SELECT_COLUMNS} FROM enquiries WHERE phone = ? ORDER BY id DESC LIMIT 1`)
-    .get(phone);
-  return (row as EnquiryRow | undefined) ?? null;
+export async function findLeadByPhone(phone: string): Promise<EnquiryRow | null> {
+  const row = await getDb().get<EnquiryRow>(
+    `SELECT ${SELECT_COLUMNS} FROM enquiries WHERE phone = ? ORDER BY id DESC LIMIT 1`,
+    phone,
+  );
+  return row ?? null;
 }
 
 /** Looks up a lead by exact (normalized) email — used by inbound email association. */
-export function findLeadByEmail(email: string): EnquiryRow | null {
-  const row = getDb()
-    .prepare(`SELECT ${SELECT_COLUMNS} FROM enquiries WHERE email = ? ORDER BY id DESC LIMIT 1`)
-    .get(email.toLowerCase().trim());
-  return (row as EnquiryRow | undefined) ?? null;
+export async function findLeadByEmail(email: string): Promise<EnquiryRow | null> {
+  const row = await getDb().get<EnquiryRow>(
+    `SELECT ${SELECT_COLUMNS} FROM enquiries WHERE email = ? ORDER BY id DESC LIMIT 1`,
+    email.toLowerCase().trim(),
+  );
+  return row ?? null;
 }
 
-export function listEnquiries(options: EnquiryListOptions): EnquiryListResult {
+export async function listEnquiries(options: EnquiryListOptions): Promise<EnquiryListResult> {
   const db = getDb();
   const where: string[] = [];
   const params: SQLInputValue[] = [];
@@ -116,15 +114,15 @@ export function listEnquiries(options: EnquiryListOptions): EnquiryListResult {
   }
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  const total = (
-    db.prepare(`SELECT COUNT(*) AS c FROM enquiries ${whereSql}`).get(...params) as { c: number }
-  ).c;
-  const items = db
-    .prepare(
-      `SELECT ${SELECT_COLUMNS} FROM enquiries ${whereSql}
-       ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-    )
-    .all(...params, options.limit, options.offset) as unknown as EnquiryRow[];
+  const totalRow = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM enquiries ${whereSql}`, ...params);
+  const total = totalRow?.c ?? 0;
+  const items = await db.all<EnquiryRow>(
+    `SELECT ${SELECT_COLUMNS} FROM enquiries ${whereSql}
+     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+    ...params,
+    options.limit,
+    options.offset,
+  );
 
   return { items, total };
 }
@@ -134,7 +132,7 @@ export interface EnquiryUpdate {
   notes?: string;
 }
 
-export function updateEnquiry(id: number, update: EnquiryUpdate): EnquiryRow | null {
+export async function updateEnquiry(id: number, update: EnquiryUpdate): Promise<EnquiryRow | null> {
   const db = getDb();
   const sets: string[] = [];
   const params: SQLInputValue[] = [];
@@ -148,15 +146,15 @@ export function updateEnquiry(id: number, update: EnquiryUpdate): EnquiryRow | n
   }
   if (sets.length === 0) return getEnquiryById(id);
   sets.push("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')");
-  const result = db.prepare(`UPDATE enquiries SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
-  if (Number(result.changes) === 0) return null;
+  const result = await db.run(`UPDATE enquiries SET ${sets.join(', ')} WHERE id = ?`, ...params, id);
+  if (result.changes === 0) return null;
   return getEnquiryById(id);
 }
 
-export function getStatusCounts(): StatusCounts {
-  const rows = getDb()
-    .prepare('SELECT status, COUNT(*) AS c FROM enquiries GROUP BY status')
-    .all() as { status: EnquiryStatus; c: number }[];
+export async function getStatusCounts(): Promise<StatusCounts> {
+  const rows = await getDb().all<{ status: EnquiryStatus; c: number }>(
+    'SELECT status, COUNT(*) AS c FROM enquiries GROUP BY status',
+  );
   const counts: StatusCounts = {
     total: 0,
     new: 0,
@@ -176,10 +174,11 @@ export function getStatusCounts(): StatusCounts {
 
 // --- Messages (unified conversation log) -----------------------------------
 
-export function listMessages(leadId: number): MessageRow[] {
-  return getDb()
-    .prepare('SELECT * FROM messages WHERE lead_id = ? ORDER BY created_at ASC, id ASC')
-    .all(leadId) as unknown as MessageRow[];
+export async function listMessages(leadId: number): Promise<MessageRow[]> {
+  return getDb().all<MessageRow>(
+    'SELECT * FROM messages WHERE lead_id = ? ORDER BY created_at ASC, id ASC',
+    leadId,
+  );
 }
 
 export interface NewMessage {
@@ -196,44 +195,40 @@ export interface NewMessage {
  * same provider message id can arrive more than once — dedupe by it instead
  * of storing duplicate conversation entries.
  */
-export function messageExistsByExternalId(leadId: number, externalMessageId: string): boolean {
+export async function messageExistsByExternalId(leadId: number, externalMessageId: string): Promise<boolean> {
   if (!externalMessageId) return false;
-  const row = getDb()
-    .prepare('SELECT id FROM messages WHERE lead_id = ? AND external_message_id = ? LIMIT 1')
-    .get(leadId, externalMessageId);
+  const row = await getDb().get<{ id: number }>(
+    'SELECT id FROM messages WHERE lead_id = ? AND external_message_id = ? LIMIT 1',
+    leadId,
+    externalMessageId,
+  );
   return Boolean(row);
 }
 
-export function addMessage(leadId: number, message: NewMessage): MessageRow {
+export async function addMessage(leadId: number, message: NewMessage): Promise<MessageRow> {
   const db = getDb();
-  const result = db
-    .prepare(
-      `INSERT INTO messages (lead_id, channel, direction, content, status, external_message_id)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      leadId,
-      message.channel,
-      message.direction,
-      message.content.slice(0, 10000),
-      message.status ?? 'sent',
-      message.external_message_id ?? '',
-    );
-  const row = db
-    .prepare('SELECT * FROM messages WHERE id = ?')
-    .get(Number(result.lastInsertRowid)) as unknown as MessageRow;
+  const result = await db.run(
+    `INSERT INTO messages (lead_id, channel, direction, content, status, external_message_id)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    leadId,
+    message.channel,
+    message.direction,
+    message.content.slice(0, 10000),
+    message.status ?? 'sent',
+    message.external_message_id ?? '',
+  );
+  const row = await db.get<MessageRow>('SELECT * FROM messages WHERE id = ?', Number(result.lastInsertRowid));
+  if (!row) throw new Error('Failed to read back the created message.');
   return row;
 }
 
 // --- CSV export --------------------------------------------------------------
 
 /** Builds a CSV string of all leads. Escapes quotes, commas and newlines. */
-export function exportEnquiriesCsv(): string {
-  const rows = getDb()
-    .prepare(
-      `SELECT ${SELECT_COLUMNS} FROM enquiries ORDER BY created_at DESC, id DESC`,
-    )
-    .all() as unknown as EnquiryRow[];
+export async function exportEnquiriesCsv(): Promise<string> {
+  const rows = await getDb().all<EnquiryRow>(
+    `SELECT ${SELECT_COLUMNS} FROM enquiries ORDER BY created_at DESC, id DESC`,
+  );
 
   const escape = (value: string | number): string => {
     let s = String(value);

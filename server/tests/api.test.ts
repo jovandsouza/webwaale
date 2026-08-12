@@ -22,6 +22,19 @@ import { resetRateLimitBuckets } from '../src/middleware/rateLimit.js';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webwaale-test-'));
 const dbFile = path.join(tmpDir, 'test.db');
 
+/** Removes the temp dir with retries — on Windows the just-closed DB
+ * file can still be locked for a few ms. */
+async function rmDirRetry(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 const config = loadConfig({
   ...process.env,
   DB_PATH: dbFile,
@@ -35,15 +48,15 @@ const config = loadConfig({
 
 let app: Express;
 
-before(() => {
-  initDb(config.dbPath);
+before(async () => {
+  await initDb(config.dbUrl);
   app = createApp(config);
 });
 
-after(() => {
+after(async () => {
   resetRateLimitBuckets();
-  closeDb();
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  await closeDb();
+  await rmDirRetry(tmpDir);
 });
 
 const validEnquiry = {
@@ -87,7 +100,10 @@ describe('POST /api/enquiries', () => {
     assert.equal(typeof res.body.enquiry.id, 'number');
     assert.equal(typeof res.body.enquiry.created_at, 'string');
 
-    const row = getDb().prepare('SELECT * FROM enquiries WHERE id = ?').get(res.body.enquiry.id) as {
+    const row = (await getDb().get(
+      'SELECT * FROM enquiries WHERE id = ?',
+      res.body.enquiry.id,
+    )) as {
       status: string;
       name: string;
       source: string;
@@ -103,7 +119,7 @@ describe('POST /api/enquiries', () => {
       .post('/api/enquiries')
       .send({ ...validEnquiry, source: 'google', utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'launch' });
     assert.equal(res.status, 201);
-    const row = getDb().prepare('SELECT source, utm FROM enquiries WHERE id = ?').get(res.body.enquiry.id) as {
+    const row = (await getDb().get('SELECT source, utm FROM enquiries WHERE id = ?', res.body.enquiry.id)) as {
       source: string;
       utm: string;
     };
@@ -179,12 +195,12 @@ describe('POST /api/enquiries', () => {
 
 describe('spam & abuse protection', () => {
   it('silently discards submissions that fill the honeypot field', async () => {
-    const before = (getDb().prepare('SELECT COUNT(*) AS c FROM enquiries').get() as { c: number }).c;
+    const before = (await getDb().get('SELECT COUNT(*) AS c FROM enquiries'))?.c ?? 0;
     const res = await request(app)
       .post('/api/enquiries')
       .send({ ...validEnquiry, company_website: 'https://spam.example.com' });
     assert.equal(res.status, 201);
-    const after = (getDb().prepare('SELECT COUNT(*) AS c FROM enquiries').get() as { c: number }).c;
+    const after = (await getDb().get('SELECT COUNT(*) AS c FROM enquiries'))?.c ?? 0;
     assert.equal(after, before, 'honeypot submissions must not be persisted');
   });
 
@@ -228,7 +244,7 @@ describe('spam & abuse protection', () => {
 describe('email notifications (log mode — nothing is sent)', () => {
   it('builds notifications addressed to ADMIN_EMAIL without network I/O', async () => {
     const service = createEmailService(config);
-    const lead = getDb().prepare('SELECT * FROM enquiries ORDER BY id DESC LIMIT 1').get() as Parameters<
+    const lead = (await getDb().get('SELECT * FROM enquiries ORDER BY id DESC LIMIT 1')) as Parameters<
       typeof service.sendNewEnquiryNotification
     >[0];
     const result = await service.sendNewEnquiryNotification(lead);
@@ -245,14 +261,14 @@ describe('email notifications (log mode — nothing is sent)', () => {
 
 describe('database persistence', () => {
   it('keeps enquiries after closing and reopening the database file', async () => {
-    closeDb();
-    initDb(config.dbPath);
+    await closeDb();
+    await initDb(config.dbUrl);
     const res = await request(app).post('/api/enquiries').send(validEnquiry);
     assert.equal(res.status, 201);
 
-    closeDb();
-    initDb(config.dbPath);
-    const count = (getDb().prepare('SELECT COUNT(*) AS c FROM enquiries').get() as { c: number }).c;
+    await closeDb();
+    await initDb(config.dbUrl);
+    const count = (await getDb().get('SELECT COUNT(*) AS c FROM enquiries'))?.c ?? 0;
     assert.ok(count > 0, 'enquiries should survive a database reopen');
   });
 });
@@ -492,16 +508,19 @@ describe('inbound email (webhook — PLANNED until configured)', () => {
     assert.equal(res.body.draftCreated, true);
     assert.equal(res.body.mode, 'draft');
 
-    const lead = getDb().prepare("SELECT * FROM enquiries WHERE email = 'customer@reply.example'").get() as {
+    const lead = (await getDb().get(
+      "SELECT * FROM enquiries WHERE email = 'customer@reply.example'",
+    )) as {
       id: number;
       source: string;
     };
     assert.ok(lead, 'lead should be created from the inbound email');
     assert.equal(lead.source, 'other');
 
-    const messages = getDb()
-      .prepare('SELECT * FROM messages WHERE lead_id = ? ORDER BY id')
-      .all(lead.id) as { channel: string; direction: string; status: string }[];
+    const messages = (await getDb().all(
+      'SELECT * FROM messages WHERE lead_id = ? ORDER BY id',
+      lead.id,
+    )) as { channel: string; direction: string; status: string }[];
     assert.equal(messages.length, 2, 'incoming message + AI draft');
     assert.equal(messages[0].channel, 'email');
     assert.equal(messages[0].direction, 'incoming');
@@ -528,9 +547,9 @@ describe('inbound email (webhook — PLANNED until configured)', () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.leadId, created.body.enquiry.id, 'must reuse the existing lead');
 
-    const count = getDb()
-      .prepare('SELECT COUNT(*) AS c FROM enquiries WHERE email = ?')
-      .get('existing@example.com') as { c: number };
+    const count = (await getDb().get('SELECT COUNT(*) AS c FROM enquiries WHERE email = ?', 'existing@example.com')) as {
+      c: number;
+    };
     assert.equal(count.c, 1, 'no duplicate lead created');
   });
 });
@@ -554,11 +573,9 @@ describe('send-approved-reply (Approval mode)', () => {
   it('rejects replies to leads without an email address', async () => {
     const cookie = await login();
     // Insert a lead directly (the public API would reject an empty email).
-    const row = getDb()
-      .prepare(
-        "INSERT INTO enquiries (name, business_name, email, phone, business_type, package, message, status) VALUES ('No Mail', 'No Mail Co', '', '9876543210', 'other', 'not_sure', '', 'new')",
-      )
-      .run();
+    const row = await getDb().run(
+      "INSERT INTO enquiries (name, business_name, email, phone, business_type, package, message, status) VALUES ('No Mail', 'No Mail Co', '', '9876543210', 'other', 'not_sure', '', 'new')",
+    );
     const id = Number(row.lastInsertRowid);
     const res = await request(app)
       .post(`/api/admin/enquiries/${id}/send-reply`)
@@ -593,7 +610,7 @@ describe('email header injection defense (CRLF sanitization)', () => {
       .post('/api/enquiries')
       .send({ ...validEnquiry, name: 'Bob\r\nBcc: attacker@evil.com' });
     assert.equal(res.status, 201);
-    const row = getDb().prepare('SELECT name FROM enquiries WHERE id = ?').get(res.body.enquiry.id) as {
+    const row = (await getDb().get('SELECT name FROM enquiries WHERE id = ?', res.body.enquiry.id)) as {
       name: string;
     };
     assert.ok(!/\r|\n/.test(row.name), 'stored name must not contain CR or LF');
@@ -606,7 +623,7 @@ describe('email header injection defense (CRLF sanitization)', () => {
   it('sanitizes subjects built from lead data even for bypass paths', async () => {
     const service = createEmailService(config);
     const hostile = {
-      ...getDb().prepare('SELECT * FROM enquiries ORDER BY id DESC LIMIT 1').get(),
+      ...(await getDb().get('SELECT * FROM enquiries ORDER BY id DESC LIMIT 1')),
       name: 'Eve\r\nBcc: x@y.com',
     } as Parameters<typeof service.sendNewEnquiryNotification>[0];
     const notification = await service.sendNewEnquiryNotification(hostile);
@@ -679,7 +696,9 @@ describe('WhatsApp webhook (official Meta Cloud API)', () => {
     assert.equal(res.status, 200);
     assert.equal(res.body.received, 1);
 
-    const lead = getDb().prepare("SELECT * FROM enquiries WHERE phone = '9876543219'").get() as {
+    const lead = (await getDb().get(
+      "SELECT * FROM enquiries WHERE phone = '9876543219'",
+    )) as {
       id: number;
       source: string;
       status: string;
@@ -688,7 +707,7 @@ describe('WhatsApp webhook (official Meta Cloud API)', () => {
     assert.equal(lead.source, 'whatsapp');
     assert.equal(lead.status, 'new');
 
-    const message = getDb().prepare('SELECT * FROM messages WHERE lead_id = ?').get(lead.id) as {
+    const message = (await getDb().get('SELECT * FROM messages WHERE lead_id = ?', lead.id)) as {
       channel: string;
       direction: string;
       external_message_id: string;
@@ -747,9 +766,9 @@ describe('webhook dedupe by provider message id', () => {
     assert.equal(retried.status, 200);
     assert.equal(retried.body.messageId, -1, 'retried delivery must be skipped');
 
-    const count = getDb()
-      .prepare("SELECT COUNT(*) AS c FROM messages WHERE external_message_id = 'mail.dedupe-1'")
-      .get() as { c: number };
+    const count = (await getDb().get(
+      "SELECT COUNT(*) AS c FROM messages WHERE external_message_id = 'mail.dedupe-1'",
+    )) as { c: number };
     assert.equal(count.c, 1, 'exactly one message stored for the provider id');
   });
 });

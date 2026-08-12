@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { AppConfig } from '../config.js';
 import { createEnquiry } from '../services/enquiryService.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { createEmailService } from '../services/emailService.js';
 import { validateEnquiry } from '../validation/enquiryValidation.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
@@ -18,7 +19,7 @@ export function createEnquiriesRouter(config: AppConfig): Router {
   const emailService = createEmailService(config);
   const rateLimiter = createRateLimiter(config.enquiryRateLimitMax, config.rateLimitWindowMs);
 
-  router.post('/enquiries', rateLimiter, (req, res) => {
+  router.post('/enquiries', rateLimiter, asyncHandler(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
 
     // Honeypot: real humans never see or fill this hidden field. Bots that do
@@ -39,7 +40,7 @@ export function createEnquiriesRouter(config: AppConfig): Router {
     }
 
     try {
-      const enquiry = createEnquiry(data);
+      const enquiry = await createEnquiry(data);
 
       // Notifications run after persistence; never block or fail the response.
       void emailService.sendNewEnquiryNotification(enquiry);
@@ -53,7 +54,7 @@ export function createEnquiriesRouter(config: AppConfig): Router {
       console.error('[enquiries] failed to persist enquiry:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'Something went wrong while saving your enquiry. Please try again.' });
     }
-  });
+  }));
 
   return router;
 }

@@ -89,16 +89,16 @@ export interface InboundWhatsAppResult {
  * Stores inbound WhatsApp messages: find-or-create the lead (by phone) and
  * append each message to its conversation log.
  */
-export function handleInboundWhatsAppMessages(payload: unknown): InboundWhatsAppResult {
+export async function handleInboundWhatsAppMessages(payload: unknown): Promise<InboundWhatsAppResult> {
   const incoming = extractIncomingMessages(payload);
   const leads: { leadId: number; messageId: number }[] = [];
 
   for (const message of incoming) {
     const phone = normalizePhone(message.waId);
-    let lead = phone ? findLeadByPhone(phone) : null;
+    let lead = phone ? await findLeadByPhone(phone) : null;
 
     if (!lead) {
-      lead = createEnquiry({
+      lead = await createEnquiry({
         name: message.profileName,
         business_name: `${message.profileName} (WhatsApp)`,
         email: '',
@@ -112,11 +112,11 @@ export function handleInboundWhatsAppMessages(payload: unknown): InboundWhatsApp
 
     // Meta retries webhook deliveries; dedupe by the provider message id so a
     // retried event never creates a duplicate conversation entry.
-    if (message.externalId && messageExistsByExternalId(lead.id, message.externalId)) {
+    if (message.externalId && (await messageExistsByExternalId(lead.id, message.externalId))) {
       continue;
     }
 
-    const stored = addMessage(lead.id, {
+    const stored = await addMessage(lead.id, {
       channel: 'whatsapp',
       direction: 'incoming',
       content: message.text,

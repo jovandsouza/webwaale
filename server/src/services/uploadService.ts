@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import type { AppConfig } from '../config.js';
 
 /**
  * Secure client asset uploads.
@@ -13,6 +15,11 @@ import path from 'node:path';
  *
  * SVG is treated specially: it is valid input but is always served as a
  * download (never inline), and scripts/event handlers make it rejected.
+ *
+ * Storage is abstracted behind UploadStore: a local filesystem store for
+ * development/tests, and Cloudflare R2 for production (where the host's
+ * filesystem may be ephemeral, e.g. Render free tier). The database row
+ * always holds the metadata; only the bytes live in the store.
  */
 
 export type DetectedUpload =
@@ -55,7 +62,7 @@ export function detectUpload(buffer: Buffer): DetectedUpload {
   // SVG: text starting with optional BOM/whitespace then "<" (case-insensitive).
   const head = buffer.subarray(0, MAX_SNIPPET).toString('utf8');
   const trimmed = head.replace(/^\uFEFF?\s*/, '').toLowerCase();
-  if (trimmed.startsWith('<' ) && trimmed.includes('<svg')) {
+  if (trimmed.startsWith('<') && trimmed.includes('<svg')) {
     if (looksLikeExecutableSvg(trimmed)) {
       throw new UploadError('This SVG contains scripts or external resources and cannot be accepted.');
     }
@@ -86,9 +93,9 @@ function looksLikeExecutableSvg(content: string): boolean {
     'foreignobject',
     'xlink:href',
     'href="http',
-    'href=\'http',
+    "href='http",
     'href="//',
-    'href=\'//',
+    "href='//",
     '<!doctype',
     '<!entity',
     '<?xml-stylesheet',
@@ -115,21 +122,81 @@ export interface StoredUpload {
   inline: boolean;
 }
 
+// --- Storage abstraction ---------------------------------------------------
+
+export interface UploadStore {
+  put(formId: number, storedName: string, buffer: Buffer, contentType: string): Promise<void>;
+  get(formId: number, storedName: string): Promise<Buffer>;
+  delete(formId: number, storedName: string): Promise<void>;
+}
+
+/** Local filesystem store (development + tests). */
+function createDiskStore(uploadsDir: string): UploadStore {
+  const filePath = (formId: number, storedName: string): string =>
+    path.join(uploadsDir, String(formId), path.basename(storedName));
+  return {
+    async put(formId, storedName, buffer) {
+      const dir = path.join(uploadsDir, String(formId));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(filePath(formId, storedName), buffer, { flag: 'wx' });
+    },
+    async get(formId, storedName) {
+      return fs.readFileSync(filePath(formId, storedName));
+    },
+    async delete(formId, storedName) {
+      await fs.promises.rm(filePath(formId, storedName), { force: true });
+    },
+  };
+}
+
+/** Cloudflare R2 store (production — persistent, survives host restarts). */
+function createR2Store(config: AppConfig): UploadStore {
+  const { accountId, accessKeyId, secretAccessKey, bucket } = config.r2;
+  const client = new S3Client({
+    region: 'auto',
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId, secretAccessKey },
+  });
+  const key = (formId: number, storedName: string): string => `${formId}/${storedName}`;
+  return {
+    async put(formId, storedName, buffer, contentType) {
+      await client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: key(formId, storedName), Body: buffer, ContentType: contentType }),
+      );
+    },
+    async get(formId, storedName) {
+      const output = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key(formId, storedName) }));
+      if (!output.Body) throw new Error('Object body is empty.');
+      const chunks: Buffer[] = [];
+      for await (const chunk of output.Body as AsyncIterable<Uint8Array>) {
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    },
+    async delete(formId, storedName) {
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key(formId, storedName) }));
+    },
+  };
+}
+
+/** Picks the right store for the active config (R2 in production, disk otherwise). */
+export function createUploadStore(config: AppConfig): UploadStore {
+  return config.uploadsProvider === 'r2' && config.r2.accountId ? createR2Store(config) : createDiskStore(config.uploadsDir);
+}
+
 /**
- * Validates content + writes it to disk under a random name inside the
- * form's upload directory. Returns metadata for the database row.
+ * Validates content and writes it into the store under a random name inside
+ * the form's namespace. Returns metadata for the database row.
  */
-export function storeUpload(
-  uploadsDir: string,
+export async function storeUpload(
+  store: UploadStore,
   formId: number,
   buffer: Buffer,
   originalName: string,
-): StoredUpload {
+): Promise<StoredUpload> {
   const detected = detectUpload(buffer);
   const storedName = `${crypto.randomUUID()}.${detected.ext}`;
-  const dir = path.join(uploadsDir, String(formId));
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, storedName), buffer, { flag: 'wx' });
+  await store.put(formId, storedName, buffer, detected.mime);
   return {
     storedName,
     originalName: sanitizeOriginalName(originalName),

@@ -59,7 +59,7 @@ export function normalizeSenderEmail(raw: string): string | null {
  * address (or creates a new lead), stores the message, and — in Draft /
  * Approval mode — creates an AI-assisted reply draft. Nothing is ever sent.
  */
-export function processInboundEmail(config: AppConfig, input: InboundEmailInput): InboundEmailResult {
+export async function processInboundEmail(config: AppConfig, input: InboundEmailInput): Promise<InboundEmailResult> {
   const from = normalizeSenderEmail(input.from);
   if (!from) {
     throw new Error('Invalid inbound sender address.');
@@ -69,10 +69,10 @@ export function processInboundEmail(config: AppConfig, input: InboundEmailInput)
   const subject = (input.subject ?? '').replace(/[\r\n\t]+/g, ' ').slice(0, 300);
   const fromName = (input.fromName ?? '').replace(/[\r\n\t]+/g, ' ').slice(0, 100);
 
-  let lead = findLeadByEmail(from);
+  let lead = await findLeadByEmail(from);
 
   if (!lead) {
-    lead = createEnquiry({
+    lead = await createEnquiry({
       name: fromName || from.split('@')[0],
       business_name: fromName ? `${fromName} (Email)` : from.split('@')[0],
       email: from,
@@ -86,11 +86,11 @@ export function processInboundEmail(config: AppConfig, input: InboundEmailInput)
 
   // Dedupe: providers retry failed webhook deliveries, so the same provider
   // message id may arrive twice. Skip storing a duplicate conversation entry.
-  if (input.externalMessageId && messageExistsByExternalId(lead.id, input.externalMessageId)) {
+  if (input.externalMessageId && (await messageExistsByExternalId(lead.id, input.externalMessageId))) {
     return { lead, messageId: -1, draftCreated: false };
   }
 
-  const stored = addMessage(lead.id, {
+  const stored = await addMessage(lead.id, {
     channel: 'email',
     direction: 'incoming',
     content: subject ? `Subject: ${subject}\n\n${body}` : body,
@@ -103,7 +103,7 @@ export function processInboundEmail(config: AppConfig, input: InboundEmailInput)
   const aiMode = config.automationMode;
   let draftCreated = false;
   if (aiMode === 'draft' || aiMode === 'approval') {
-    createDraftMessage(lead, aiMode);
+    await createDraftMessage(lead, aiMode);
     draftCreated = true;
   }
 
