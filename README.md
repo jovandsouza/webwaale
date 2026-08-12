@@ -20,7 +20,7 @@ conversations.
 | --------- | ------------------------------------------------------------------- |
 | Frontend  | React 18 + Vite 5 + TypeScript, React Router, lucide-react icons    |
 | Backend   | Node.js + Express 4 + TypeScript                                    |
-| Database  | SQLite (local `file:` in dev/tests; hosted **Turso** `libsql://` in production) via `@libsql/client` |
+| Database  | SQLite (local `file:` in dev/tests) via `@libsql/client`; **Supabase PostgreSQL** (`DATABASE_URL`) in production via `pg` — one portable SQL layer for both |
 | Email     | Nodemailer (SMTP) behind a provider abstraction (`IMPLEMENTED` log mode / `CONFIGURED` SMTP) |
 | Testing   | Backend: `node:test` + supertest · Frontend: Vitest + Testing Library |
 | Fonts     | Self-hosted variable fonts (Fraunces + Manrope) — zero external requests |
@@ -41,10 +41,10 @@ webwaale/
 │   │   ├── pages/           # LandingPage, AdminPage, NotFound
 │   │   └── styles/          # design tokens + global/landing/admin CSS
 │   └── tests/               # Vitest + Testing Library
-├── server/                  # Express + SQLite backend
+├── server/                  # Express backend (SQLite locally, Supabase PostgreSQL in prod)
 │   ├── src/
 │   │   ├── config.ts        # all env-driven configuration
-│   │   ├── db.ts            # SQLite driver + versioned migrations
+│   │   ├── db.ts            # dual-dialect driver (SQLite + PostgreSQL) + migrations
 │   │   ├── routes/          # health, enquiries, admin, webhooks
 │   │   ├── services/        # enquiryService (CRM), emailService, whatsappService, aiService
 │   │   ├── validation/      # server-side enquiry validation
@@ -57,7 +57,7 @@ webwaale/
 
 ## Prerequisites
 
-- **Node.js ≥ 23.4** (uses the built-in `node:sqlite` driver — no compilation needed)
+- **Node.js ≥ 23.4** (no compilation needed; the database driver is pure JS)
 - npm ≥ 10
 - No database server, no API keys required for local development
 
@@ -76,7 +76,9 @@ with comments. Key ones:
 | Variable                    | Default              | Purpose                                              |
 | --------------------------- | -------------------- | ---------------------------------------------------- |
 | `PORT`                      | `4000`               | API port                                             |
-| `DB_PATH`                   | `./data/webwaale.db` | SQLite file                                          |
+| `DB_PATH`                   | `./data/webwaale.db` | Local SQLite file (dev/tests only)                  |
+| `DATABASE_URL`              | —                    | Supabase PostgreSQL connection string (production)   |
+| `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | — | Supabase project + private Storage (production) |
 | `ADMIN_PASSWORD`            | `webwaale-dev`       | Admin dashboard password (**change it**)             |
 | `AUTH_SECRET`               | dev value            | HMAC secret for admin session cookies (**change it**) |
 | `ADMIN_EMAIL`               | `dsouzajovan7@gmail.com` | Central business inbox for all notifications    |
@@ -93,16 +95,22 @@ with comments. Key ones:
 
 ## Database
 
-SQLite at `server/data/webwaale.db` locally (auto-created, Git-ignored). Schema is managed by
-versioned migrations in `server/src/db.ts` — a fresh checkout initializes itself and
-existing databases upgrade in place. `PRAGMA journal_mode = WAL` is enabled.
+Locally the database is SQLite at `server/data/webwaale.db` (auto-created, Git-ignored).
+In production it is **Supabase PostgreSQL** — the engine is chosen purely by the connection
+URL, so the same code runs everywhere:
 
-The database layer is an **async wrapper over `@libsql/client`** with one code path:
-- Local dev / tests → a plain `file:` SQLite file (same as before).
-- Production → a hosted **Turso** database (`TURSO_URL` + `TURSO_AUTH_TOKEN`), which keeps
-  the data safe on hosts with ephemeral filesystems (Render free tier).
-Uploaded assets follow the same pattern via the upload store: local disk in dev, **Cloudflare
-R2** in production when `R2_*` is configured.
+- Local dev / tests → a plain `file:` SQLite file via `@libsql/client`.
+- Production → **Supabase PostgreSQL** via `DATABASE_URL` (node-postgres connection pool).
+  SQL is written in a portable dialect and translated automatically for Postgres
+  (`?` → `$1..$n`, ISO-8601 UTC timestamps), with separate migration sets per engine.
+
+Schema is managed by versioned migrations in `server/src/db.ts` — a fresh checkout
+initializes itself and existing databases upgrade in place. On Postgres, **RLS + Storage
+policies come from `supabase/schema.sql`** (run once in the Supabase SQL Editor).
+
+Uploaded assets follow the same pattern via the upload store: local disk in dev, and a
+**private Supabase Storage bucket** (`SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`) in
+production — bytes never touch the host filesystem.
 
 **Tables**
 
@@ -112,15 +120,18 @@ R2** in production when `R2_*` is configured.
   - `source`: `website, whatsapp, google, instagram, referral, direct, other`
 - `messages` — unified conversation log: `id, lead_id (FK), channel (website/email/whatsapp/manual),
   direction (incoming/outgoing), content, status, external_message_id, created_at`
+- `onboarding_forms` — one per lead: token hash/prefix/cipher, package, status, answers (JSON), timestamps
+- `onboarding_assets` — uploaded file metadata (bytes live in the private Storage bucket)
 - `schema_migrations` — migration bookkeeping
 
 **Backup & restore**
 
 ```bash
-# The database is a single file (plus WAL/SHM files). To back up:
+# LOCAL ONLY (dev): the database is a single file (plus WAL/SHM files).
 cp server/data/webwaale.db backups/$(date +%F).db
 # To restore: stop the server, replace the file, start it again.
 # Or export everything from the admin dashboard → "Export CSV".
+# PRODUCTION (Supabase): use Dashboard → Database → Backups.
 ```
 
 ## Development
@@ -177,7 +188,8 @@ served from one process. `dist/robots.txt` and `dist/sitemap.xml` get the real
 ```
 Customer submits → client validation → POST /api/enquiries
   → rate limit → honeypot check → server validation
-  → persisted in SQLite → admin email notification (ADMIN_EMAIL)
+  → persisted in the database (SQLite locally / Supabase PostgreSQL in prod)
+  → admin email notification (ADMIN_EMAIL)
   → customer confirmation email (only when email is actually configured)
   → success panel shown to the customer (never faked)
 ```
@@ -426,7 +438,7 @@ Meta traffic and sending replies.
 - Admin: single shared password (dev MVP), HMAC-signed expiring HttpOnly/SameSite=Lax
   cookie (`Secure` added automatically in production), timing-safe comparisons, login
   rate limiting. **Before public deployment: replace with per-user accounts.**
-- CORS restricted to `CLIENT_ORIGIN`; `X-Content-Type-Options`, `X-Frame-Options`,
+- CORS restricted to `CLIENT_ORIGIN` + `PUBLIC_URL` (never `*`); `X-Content-Type-Options`, `X-Frame-Options`,
   `Referrer-Policy` headers; no stack traces in error responses; webhook endpoints return
   501 until explicitly configured; inbound webhook payloads are HMAC-verified and deduped
   by provider message id.
@@ -439,10 +451,9 @@ Meta traffic and sending replies.
 **Ready now:** production build (`npm run build` + `npm start`), env-driven config, WAL
 SQLite, static SEO files, no external services required to run.
 
-**Recommended hosting:** one small VPS (e.g. ₹500–₹1,500/mo India: Hostinger, DigitalOcean,
-Hetzner) or a container platform (Render/Railway/Fly.io) running `npm install && npm run
-build && npm start` behind HTTPS (Caddy/Nginx or the platform's TLS). SQLite is fine at
-this scale; keep `server/data/` on persistent storage.
+**Recommended hosting:** Render (free tier works — see below) or one small VPS. In production
+the app is fully **stateless**: **Supabase PostgreSQL** (`DATABASE_URL`) + **Supabase Storage**
+for customer uploads, so no local disk persistence is required — safe on Render's free tier.
 
 **Still required before public launch:**
 1. A domain + HTTPS (the server enforces strong `ADMIN_PASSWORD`/`AUTH_SECRET` in production)
@@ -453,20 +464,21 @@ this scale; keep `server/data/` on persistent storage.
 6. An AI provider key if AI drafting should use a real LLM
 7. Replace the SVG social preview with a PNG/JPG `og-image` (1200×630) for WhatsApp/Facebook
 
-## Deploy to Render (free, ~15 minutes)
+## Deploy to Render (free, ~20 minutes)
 
 WebWaale is a single Node process that serves both the built client and the API, so one free
 deployment on **Render** runs the whole product. Because Render's free tier has an
-**ephemeral filesystem** (local files are wiped on restart/redeploy), the app uses hosted
-storage for everything that must persist:
+**ephemeral filesystem** (local files are wiped on restart/redeploy), production runs on
+**Supabase** — and the server **refuses to boot** in production without a hosted database +
+storage:
 
-| Persisted data | Free production option | Why |
+| Persisted data | Production option | Why |
 | --- | --- | --- |
-| Leads + onboarding submissions + answers | **Turso** (hosted SQLite, `libsql://`) | Same SQLite SQL, free tier, data survives restarts |
-| Uploaded logos/assets | **Cloudflare R2** (10 GB, no egress fees) | S3-compatible object storage, data survives restarts |
+| Leads, onboarding submissions, answers, conversations | **Supabase PostgreSQL** (`DATABASE_URL`) | Managed Postgres, free tier, survives restarts |
+| Uploaded logos/assets | **Supabase Storage** (private bucket `webwaale-assets`) | Private object storage, served through the API |
 
-Local dev/tests still use the plain `file:` database and disk uploads — nothing changes
-locally. The server refuses to boot in production without strong `ADMIN_PASSWORD`/`AUTH_SECRET`.
+Local dev/tests keep using the plain `file:` SQLite database and disk uploads — nothing
+changes locally. A `render.yaml` blueprint is included for one-click deploys.
 
 ### 1. Push the project to GitHub
 
@@ -480,40 +492,41 @@ git remote add origin git@github.com:<you>/webwaale.git
 git push -u origin main
 ```
 
-### 2. Create the free storage
+### 2. Set up Supabase (free)
 
-1. **Turso** — sign up at https://turso.tech, then create a database:
-   ```bash
-   npm i -g @libsql/cli  # or use the turso CLI
-   turso auth login
-   turso db create webwaale
-   turso db show webwaale --url       # → TURSO_URL (libsql://...)
-   turso db tokens create webwaale    # → TURSO_AUTH_TOKEN
-   ```
-2. **Cloudflare R2** — sign up at https://dash.cloudflare.com → R2 → create a bucket.
-   Generate an API token with "Object Read & Write" on that bucket (Account ID, Access Key ID,
-   Secret Access Key are shown there).
+1. Create a project at https://supabase.com → **New project** (free plan).
+2. Open **SQL Editor** and run the whole file **`supabase/schema.sql`** — it creates the
+   tables, indexes, **enables RLS** (deny-all for anon/authenticated) and creates the
+   **private `webwaale-assets` Storage bucket**. Idempotent — safe to re-run.
+   > **This step is mandatory.** The app auto-creates the tables on first boot, but it
+   > cannot create RLS policies or storage buckets. If you skip this file, uploads fail
+   > and protected data is not RLS-protected.
+3. Copy the credentials you'll need (all under Project Settings):
+   - **API** → `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
+     (service-role is server-side only — never expose it to the browser).
+   - **Database** → Connection string (URI): `DATABASE_URL`. Prefer the **transaction
+     pooler** URL (port 6543, host `*.pooler.supabase.com`).
 
 ### 3. Deploy the web service on Render
 
-1. https://render.com → New → **Web Service** → connect the GitHub repo.
+1. https://render.com → New → **Web Service** → connect the GitHub repo. (Or New →
+   **Blueprint** with `render.yaml` for the same result.)
 2. Render detects the `Dockerfile`. Choose the **Free** plan.
 3. Add the environment variables from `.env.production.example` — at minimum:
-   `NODE_ENV`, `ADMIN_PASSWORD`, `AUTH_SECRET`, `PUBLIC_URL`, `TURSO_URL`,
-   `TURSO_AUTH_TOKEN`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
-   `R2_BUCKET`, plus the existing `SMTP_*` values for email.
-4. Deploy. You get a URL like `https://webwaale.onrender.com`.
+   `NODE_ENV`, `ADMIN_PASSWORD`, `AUTH_SECRET`, `PUBLIC_URL`, `DATABASE_URL`,
+   `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, plus the existing `SMTP_*` values for email.
+4. Deploy. You get a URL like `https://webwaale.onrender.com` — then set `PUBLIC_URL` to it.
 
 > Free-tier notes: the service **spins down after ~15 minutes idle** and takes ~30-50 s to
-> wake on the next request. Data is never lost (it lives in Turso/R2). Upgrade to the $7/mo
-> Starter plan later for always-on + a persistent disk if you want the local-file stack.
+> wake on the next request. No data is ever lost (it lives in Supabase). Upgrade to the
+> $7/mo Starter plan later for always-on.
 
 ### 4. Verify
 
-- `https://<your-app>.onrender.com` loads the site; `/api/health` returns `{"database":"connected"}`.
+- `https://<your-app>.onrender.com/health` returns `{"status":"ok","database":"connected"}`.
 - `/admin` logs in with your `ADMIN_PASSWORD`.
-- Create an onboarding form for a lead, send the invite, and open the private link —
-  submissions and uploads persist across redeploys and spin-downs.
+- Create an onboarding form for a lead, send the invite, open the private link — submissions
+  and uploads persist across redeploys and spin-downs.
 
 ### 5. Custom domain (optional)
 
@@ -522,7 +535,7 @@ Then update `PUBLIC_URL`.
 
 ### Updating the app
 
-Push a new commit to GitHub — Render rebuilds and redeploys. Turso and R2 keep all data.
+Push a new commit to GitHub — Render rebuilds and redeploys. Supabase keeps all data.
 
 ## Known limitations
 

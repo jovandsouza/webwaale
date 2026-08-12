@@ -53,7 +53,7 @@ export async function createEnquiry(input: EnquiryInput): Promise<EnquiryRow> {
     .join('|');
   const result = await db.run(
     `INSERT INTO enquiries (name, business_name, email, phone, business_type, package, message, source, utm, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new') RETURNING id`,
     input.name,
     input.business_name,
     input.email,
@@ -209,7 +209,7 @@ export async function addMessage(leadId: number, message: NewMessage): Promise<M
   const db = getDb();
   const result = await db.run(
     `INSERT INTO messages (lead_id, channel, direction, content, status, external_message_id)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     leadId,
     message.channel,
     message.direction,

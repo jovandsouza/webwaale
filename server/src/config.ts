@@ -44,19 +44,20 @@ export interface AppConfig {
   port: number;
   /**
    * Absolute path to the local SQLite database file (used by local dev and
-   * tests; kept for logging/backup tooling).
+   * tests only). Never used in production.
    */
   dbPath: string;
   /**
    * Connection URL for the database driver: a local `file:` URL in dev/tests,
-   * or a hosted `libsql://` Turso URL in production. This is what initDb uses.
+   * or the production `DATABASE_URL` (Supabase PostgreSQL). This is what
+   * initDb uses; it picks the engine by scheme.
    */
   dbUrl: string;
-  /** Turso auth token — required only when dbUrl is a remote libsql:// URL. */
-  tursoAuthToken: string;
-  /** Allowed browser origins for CORS. */
+  /** PostgreSQL connection string (Supabase). Empty in dev/tests. */
+  databaseUrl: string;
+  /** Allowed browser origins for CORS. Always includes PUBLIC_URL. */
   clientOrigins: string[];
-  /** Dev-only admin password. Never commit a real one. */
+  /** Admin password (env only — never stored). */
   adminPassword: string;
   /** Secret used to sign the admin session cookie. */
   authSecret: string;
@@ -73,56 +74,36 @@ export interface AppConfig {
   /** Max POST /api/admin/login attempts per IP per window before 429. */
   loginRateLimitMax: number;
   rateLimitWindowMs: number;
-  /**
-   * Shared secret used to verify Meta WhatsApp webhook signatures.
-   * Empty string = WhatsApp integration not configured (webhook returns 501).
-   */
   whatsappWebhookSecret: string;
-  /** Token Meta sends back during webhook URL verification (hub.verify_token). */
   whatsappVerifyToken: string;
-  /** Public site URL, used in email links and future absolute URLs. */
   publicUrl: string;
-  /**
-   * AI reply automation mode: 'draft' (default), 'approval' or 'automated'.
-   * Only 'draft' is safe to run unattended — see aiService.ts. Inbound
-   * messages automatically get a draft in draft/approval modes; sending a
-   * reply always requires an explicit human action on this MVP.
-   */
   automationMode: 'draft' | 'approval' | 'automated';
-  /** Shared secret that signs inbound email webhooks (empty = disabled). */
   emailWebhookSecret: string;
-  // --- Client onboarding system ------------------------------------------
-  /**
-   * How long a private onboarding link stays valid after creation, in days.
-   * After this the token is refused (the admin can create a fresh form or
-   * extend the expiry). 0 disables expiry entirely.
-   */
   onboardingTokenTtlDays: number;
-  /**
-   * Where completed onboarding requirements are notified. Defaults to the
-   * dedicated onboarding inbox required by the business workflow.
-   */
   onboardingNotifyEmail: string;
   /**
-   * Where client-uploaded assets are stored: 'disk' (local filesystem — dev/
-   * tests) or 'r2' (Cloudflare R2 object storage — production on ephemeral
-   * hosts like Render free).
+   * Where client-uploaded assets are stored: 'supabase' (private Supabase
+   * Storage bucket — production) or 'disk' (local filesystem — dev/tests).
    */
-  uploadsProvider: 'disk' | 'r2';
-  /** Cloudflare R2 credentials (only used when uploadsProvider is 'r2'). */
-  r2: {
-    accountId: string;
-    accessKeyId: string;
-    secretAccessKey: string;
-    bucket: string;
+  uploadsProvider: 'supabase' | 'disk';
+  /** Supabase credentials + private storage bucket (server-side only). */
+  supabase: {
+    url: string;
+    /** Public/publishable anon key — safe for the browser, unused server-side. */
+    anonKey: string;
+    /**
+     * Service-role key — bypasses RLS. NEVER exposed to the browser; the
+     * server uses it only for private Storage operations (uploads/downloads
+     * are still authorized by the app's own token/session checks first).
+     */
+    serviceRoleKey: string;
+    /** Private bucket name for onboarding assets. */
+    storageBucket: string;
   };
   /** Absolute path where disk-backed uploads are stored (dev/tests). */
   uploadsDir: string;
-  /** Max size of a single uploaded asset, in bytes. */
   maxUploadBytes: number;
-  /** Max number of assets a single onboarding form may hold (logo + others). */
   maxAssetsPerForm: number;
-  /** Max onboarding autosave/upload requests per IP per window before 429. */
   onboardingRateLimitMax: number;
 }
 
@@ -130,10 +111,10 @@ const DEV_ADMIN_PASSWORD = 'webwaale-dev';
 const DEV_AUTH_SECRET = 'dev-secret-change-me';
 
 /**
- * Fail-fast guard: in production the known development defaults for the admin
- * password and session secret are never acceptable. Refuse to start rather
- * than run with a publicly-known credential. Tests run with NODE_ENV=test and
- * explicit values, so this only affects real deployments.
+ * Fail-fast guard: in production the known development defaults and any
+ * storage that would not survive a host restart are never acceptable. Refuse
+ * to start rather than run with a publicly-known credential or an ephemeral
+ * database. Tests run with NODE_ENV=test, so this only affects deployments.
  */
 function assertProductionSecrets(env: NodeJS.ProcessEnv): void {
   if (env.NODE_ENV !== 'production') return;
@@ -143,6 +124,20 @@ function assertProductionSecrets(env: NodeJS.ProcessEnv): void {
   }
   if (!env.AUTH_SECRET || env.AUTH_SECRET === DEV_AUTH_SECRET) {
     problems.push('AUTH_SECRET must be set to a long random value in production');
+  }
+  // Production must use a hosted PostgreSQL database (Supabase) — never the
+  // local SQLite file, which would be lost on ephemeral hosts (Render free).
+  if (!env.DATABASE_URL || !/^postgres(ql)?:\/\//.test(env.DATABASE_URL)) {
+    problems.push(
+      'DATABASE_URL must be set to a Supabase PostgreSQL connection string in production (local SQLite is not allowed)',
+    );
+  }
+  // Production must use Supabase Storage for client uploads — never the local
+  // disk, which is ephemeral on Render free.
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+    problems.push(
+      'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in production so customer uploads go to Supabase Storage, not the local disk',
+    );
   }
   if (problems.length > 0) {
     throw new Error(`Refusing to start WebWaale in production mode:\n- ${problems.join('\n- ')}`);
@@ -169,21 +164,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       : path.resolve(serverRoot, env.DB_PATH)
     : path.join(serverRoot, 'data', 'webwaale.db');
 
-  const r2AccountId = env.R2_ACCOUNT_ID ?? '';
-  const r2AccessKeyId = env.R2_ACCESS_KEY_ID ?? '';
-  const r2SecretAccessKey = env.R2_SECRET_ACCESS_KEY ?? '';
-  const r2Bucket = env.R2_BUCKET ?? '';
+  const databaseUrl = env.DATABASE_URL ?? '';
+  const supabaseUrl = env.SUPABASE_URL ?? '';
+  const supabaseServiceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY ?? '';
+  const storageBucket = env.SUPABASE_STORAGE_BUCKET ?? 'webwaale-assets';
+
+  // CORS: the app serves its own client (same-origin), so CORS only matters
+  // when the client is hosted separately. Never '*'; always include the
+  // production public URL plus any explicitly configured CLIENT_ORIGIN list.
+  const origins = new Set<string>();
+  if (env.CLIENT_ORIGIN) {
+    for (const origin of env.CLIENT_ORIGIN.split(',')) {
+      const trimmed = origin.trim();
+      if (trimmed) origins.add(trimmed);
+    }
+  }
+  const publicUrl = (env.PUBLIC_URL ?? 'http://localhost:4000').replace(/\/+$/, '');
+  origins.add(publicUrl);
 
   return {
     env: env.NODE_ENV ?? 'development',
     port: Number.isInteger(port) && port > 0 ? port : 4000,
     dbPath,
-    dbUrl: env.TURSO_URL ?? dbPath,
-    tursoAuthToken: env.TURSO_AUTH_TOKEN ?? '',
-    clientOrigins: (env.CLIENT_ORIGIN ?? 'http://localhost:5173')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    // Production → DATABASE_URL (PostgreSQL); dev/tests → local file (SQLite).
+    dbUrl: databaseUrl || dbPath,
+    databaseUrl,
+    clientOrigins: [...origins],
     adminPassword: env.ADMIN_PASSWORD ?? 'webwaale-dev',
     authSecret: env.AUTH_SECRET ?? 'dev-secret-change-me',
     clientDist: env.CLIENT_DIST
@@ -204,19 +210,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     rateLimitWindowMs: 10 * 60 * 1000,
     whatsappWebhookSecret: env.WHATSAPP_WEBHOOK_SECRET ?? '',
     whatsappVerifyToken: env.WHATSAPP_VERIFY_TOKEN ?? '',
-    publicUrl: (env.PUBLIC_URL ?? 'http://localhost:4000').replace(/\/+$/, ''),
+    publicUrl,
     automationMode:
       env.AUTOMATION_MODE === 'approval' || env.AUTOMATION_MODE === 'automated' ? env.AUTOMATION_MODE : 'draft',
     emailWebhookSecret: env.EMAIL_WEBHOOK_SECRET ?? '',
     onboardingTokenTtlDays: intEnv(env, 'ONBOARDING_TOKEN_TTL_DAYS', 30),
     onboardingNotifyEmail: env.ONBOARDING_NOTIFY_EMAIL ?? 'jovandsouza5@gmail.com',
-    uploadsProvider:
-      r2AccountId && r2AccessKeyId && r2SecretAccessKey && r2Bucket ? 'r2' : 'disk',
-    r2: {
-      accountId: r2AccountId,
-      accessKeyId: r2AccessKeyId,
-      secretAccessKey: r2SecretAccessKey,
-      bucket: r2Bucket,
+    uploadsProvider: supabaseUrl && supabaseServiceRoleKey ? 'supabase' : 'disk',
+    supabase: {
+      url: supabaseUrl,
+      anonKey: env.SUPABASE_ANON_KEY ?? '',
+      serviceRoleKey: supabaseServiceRoleKey,
+      storageBucket,
     },
     uploadsDir: env.UPLOADS_DIR
       ? path.resolve(env.UPLOADS_DIR)

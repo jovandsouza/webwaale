@@ -44,6 +44,11 @@ const config = loadConfig({
   // High limit for the main suite app; dedicated low-limit apps test 429s.
   ENQUIRY_RATE_LIMIT_MAX: '10000',
   LOGIN_RATE_LIMIT_MAX: '10000',
+  // Always use the local file DB in tests, even if the host shell has a
+  // DATABASE_URL set.
+  DATABASE_URL: '',
+  SUPABASE_URL: '',
+  SUPABASE_SERVICE_ROLE_KEY: '',
 });
 
 let app: Express;
@@ -719,6 +724,18 @@ describe('WhatsApp webhook (official Meta Cloud API)', () => {
 });
 
 describe('production configuration guard', () => {
+  const prodBase = {
+    ...process.env,
+    NODE_ENV: 'production',
+    ADMIN_PASSWORD: 's3cure-prod-password',
+    AUTH_SECRET: 'a-long-random-secret-value-for-prod-only',
+  };
+  const prodStorage = {
+    DATABASE_URL: 'postgresql://postgres:password@db.example.supabase.co:5432/postgres',
+    SUPABASE_URL: 'https://xyz.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-key-123',
+  };
+
   it('refuses to start in production with default admin credentials', () => {
     assert.throws(
       () => loadConfig({ ...process.env, NODE_ENV: 'production' }),
@@ -727,15 +744,38 @@ describe('production configuration guard', () => {
     );
   });
 
-  it('starts in production when strong secrets are provided', () => {
-    const cfg = loadConfig({
-      ...process.env,
-      NODE_ENV: 'production',
-      ADMIN_PASSWORD: 's3cure-prod-password',
-      AUTH_SECRET: 'a-long-random-secret-value-for-prod-only',
-    });
+  it('refuses to start in production without a hosted PostgreSQL database', () => {
+    assert.throws(
+      () => loadConfig({ ...prodBase }),
+      /DATABASE_URL/,
+      'production startup must fail when DATABASE_URL is missing',
+    );
+  });
+
+  it('refuses to start in production with a local file database', () => {
+    assert.throws(
+      () => loadConfig({ ...prodBase, DATABASE_URL: 'file:./data/webwaale.db' }),
+      /DATABASE_URL/,
+      'production startup must fail when DATABASE_URL is not PostgreSQL',
+    );
+  });
+
+  it('refuses to start in production without Supabase upload storage', () => {
+    assert.throws(
+      () => loadConfig({ ...prodBase, DATABASE_URL: prodStorage.DATABASE_URL }),
+      /SUPABASE/,
+      'production startup must fail when Supabase storage credentials are missing',
+    );
+  });
+
+  it('starts in production when strong secrets + hosted storage are provided', () => {
+    const cfg = loadConfig({ ...prodBase, ...prodStorage });
     assert.equal(cfg.env, 'production');
     assert.equal(cfg.adminPassword, 's3cure-prod-password');
+    assert.equal(cfg.databaseUrl, prodStorage.DATABASE_URL);
+    assert.equal(cfg.uploadsProvider, 'supabase');
+    assert.equal(cfg.supabase.storageBucket, 'webwaale-assets');
+    assert.ok(cfg.clientOrigins.length > 0, 'CORS origins always include the public URL');
   });
 });
 

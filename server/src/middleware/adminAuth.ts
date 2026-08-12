@@ -56,7 +56,13 @@ export function createAdminSession(config: ReturnType<typeof loadConfig>): Admin
     crypto.createHmac('sha256', config.authSecret).update(payload).digest('hex');
 
   const createSessionToken = (): string => {
-    const payload = JSON.stringify({ sub: 'admin', exp: Date.now() + SESSION_TTL_MS });
+    // jti makes each issued token unique (defence-in-depth; the HMAC already
+    // prevents forgery and the expiry bounds replay windows).
+    const payload = JSON.stringify({
+      sub: 'admin',
+      jti: crypto.randomBytes(16).toString('base64url'),
+      exp: Date.now() + SESSION_TTL_MS,
+    });
     return `${Buffer.from(payload).toString('base64url')}.${sign(payload)}`;
   };
 

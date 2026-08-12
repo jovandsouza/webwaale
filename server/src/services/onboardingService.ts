@@ -178,7 +178,7 @@ export async function createOnboardingForm(
 
   const result = await db.run(
     `INSERT INTO onboarding_forms (lead_id, token_hash, token_prefix, token_cipher, status, package, answers_json, expires_at)
-     VALUES (?, ?, ?, ?, 'not_sent', ?, '{}', ?)`,
+     VALUES (?, ?, ?, ?, 'not_sent', ?, '{}', ?) RETURNING id`,
     leadId,
     tokenHash,
     token.slice(0, 8),
@@ -408,7 +408,7 @@ export async function addAsset(formId: number, asset: NewAsset): Promise<Onboard
   const db = getDb();
   const result = await db.run(
     `INSERT INTO onboarding_assets (form_id, kind, original_name, stored_name, mime, size)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     formId,
     asset.kind,
     asset.originalName,

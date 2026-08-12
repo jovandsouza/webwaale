@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { AppConfig } from '../config.js';
 
 /**
@@ -10,16 +10,25 @@ import type { AppConfig } from '../config.js';
  * File extensions are NEVER trusted: the real type is detected from magic
  * bytes (signatures) in the file content. Anything that is not a known,
  * safe image/PDF type is rejected outright. Files are stored under a random
- * UUID name in a per-form directory — the client-supplied filename only
+ * UUID name in a per-form namespace — the client-supplied filename only
  * lives in the database for display, and is sanitized first.
  *
  * SVG is treated specially: it is valid input but is always served as a
  * download (never inline), and scripts/event handlers make it rejected.
  *
- * Storage is abstracted behind UploadStore: a local filesystem store for
- * development/tests, and Cloudflare R2 for production (where the host's
- * filesystem may be ephemeral, e.g. Render free tier). The database row
- * always holds the metadata; only the bytes live in the store.
+ * Storage is abstracted behind UploadStore:
+ *  - a local filesystem store for development/tests, and
+ *  - Supabase Storage (a PRIVATE bucket) for production, where the host's
+ *    filesystem may be ephemeral (e.g. Render free tier).
+ *
+ * SECURITY MODEL: the Supabase client here is created with the service-role
+ * key, which bypasses Storage RLS. It lives ONLY in the server process and
+ * is NEVER sent to the browser. Every read/write still goes through the
+ * application's own authorization first (the onboarding secure token for
+ * public routes, the admin session for admin routes), so a customer can only
+ * ever reach their own form's objects. The bucket itself is private — no
+ * public policies exist, and file downloads are proxied through the API
+ * (or, where convenient, short-lived signed URLs).
  */
 
 export type DetectedUpload =
@@ -128,6 +137,8 @@ export interface UploadStore {
   put(formId: number, storedName: string, buffer: Buffer, contentType: string): Promise<void>;
   get(formId: number, storedName: string): Promise<Buffer>;
   delete(formId: number, storedName: string): Promise<void>;
+  /** Optional short-lived signed URL (Supabase Storage only). */
+  signedUrl?(formId: number, storedName: string, expiresInSeconds?: number): Promise<string>;
 }
 
 /** Local filesystem store (development + tests). */
@@ -149,39 +160,97 @@ function createDiskStore(uploadsDir: string): UploadStore {
   };
 }
 
-/** Cloudflare R2 store (production — persistent, survives host restarts). */
-function createR2Store(config: AppConfig): UploadStore {
-  const { accountId, accessKeyId, secretAccessKey, bucket } = config.r2;
-  const client = new S3Client({
-    region: 'auto',
-    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-    credentials: { accessKeyId, secretAccessKey },
+/**
+ * Object key layout inside the private bucket:
+ *   onboarding/<formId>/<randomUuid>.<safeExt>
+ *
+ * `<formId>` is the app-level namespace (each onboarding form = one
+ * customer). Storage access is never direct from the browser — the app
+ * authorizes every request by the onboarding token (customer) or admin
+ * session before touching this store, so one customer can never reach
+ * another customer's objects even though the keys are sequential.
+ */
+function objectKey(formId: number, storedName: string): string {
+  return `onboarding/${formId}/${storedName}`;
+}
+
+/** Supabase Storage store (production — persistent, survives host restarts). */
+function createSupabaseStore(config: AppConfig): UploadStore {
+  const { url, serviceRoleKey, storageBucket } = config.supabase;
+  const client: SupabaseClient = createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
   });
-  const key = (formId: number, storedName: string): string => `${formId}/${storedName}`;
+  // Memoized: ensure the bucket exists once per process (idempotent). The
+  // bucket is created private with the same MIME/size limits as the app. RLS
+  // still comes from supabase/schema.sql — this only prevents missing-bucket
+  // upload failures if that script was not run yet.
+  let bucketReady: Promise<void> | null = null;
+  const ensureBucket = (): Promise<void> => {
+    if (!bucketReady) {
+      bucketReady = (async () => {
+        const { data: existing } = await client.storage.getBucket(storageBucket);
+        if (existing) return;
+        const { error } = await client.storage.createBucket(storageBucket, {
+          public: false,
+          fileSizeLimit: 5 * 1024 * 1024,
+          allowedMimeTypes: [
+            'image/png',
+            'image/jpeg',
+            'image/webp',
+            'image/gif',
+            'image/svg+xml',
+            'application/pdf',
+          ],
+        });
+        if (error) {
+          bucketReady = null; // allow retry on next upload
+          throw new Error('Storage bucket setup failed: ' + error.message);
+        }
+      })();
+    }
+    return bucketReady;
+  };
+
   return {
     async put(formId, storedName, buffer, contentType) {
-      await client.send(
-        new PutObjectCommand({ Bucket: bucket, Key: key(formId, storedName), Body: buffer, ContentType: contentType }),
-      );
+      await ensureBucket();
+      const { error } = await client.storage
+        .from(storageBucket)
+        .upload(objectKey(formId, storedName), buffer, {
+          contentType,
+          cacheControl: 'private, max-age=300',
+          upsert: false,
+        });
+      if (error) throw new Error(`Storage upload failed: ${error.message}`);
     },
     async get(formId, storedName) {
-      const output = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key(formId, storedName) }));
-      if (!output.Body) throw new Error('Object body is empty.');
-      const chunks: Buffer[] = [];
-      for await (const chunk of output.Body as AsyncIterable<Uint8Array>) {
-        chunks.push(Buffer.from(chunk));
-      }
-      return Buffer.concat(chunks);
+      const { data, error } = await client.storage
+        .from(storageBucket)
+        .download(objectKey(formId, storedName));
+      if (error || !data) throw new Error(`Storage object missing: ${error?.message ?? 'not found'}`);
+      return Buffer.from(await data.arrayBuffer());
     },
     async delete(formId, storedName) {
-      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key(formId, storedName) }));
+      const { error } = await client.storage
+        .from(storageBucket)
+        .remove([objectKey(formId, storedName)]);
+      if (error) throw new Error(`Storage delete failed: ${error.message}`);
+    },
+    async signedUrl(formId, storedName, expiresInSeconds = 900) {
+      const { data, error } = await client.storage
+        .from(storageBucket)
+        .createSignedUrl(objectKey(formId, storedName), expiresInSeconds);
+      if (error || !data) throw new Error(`Signed URL failed: ${error?.message ?? 'no data'}`);
+      return data.signedUrl;
     },
   };
 }
 
-/** Picks the right store for the active config (R2 in production, disk otherwise). */
+/** Picks the right store for the active config (Supabase in production, disk otherwise). */
 export function createUploadStore(config: AppConfig): UploadStore {
-  return config.uploadsProvider === 'r2' && config.r2.accountId ? createR2Store(config) : createDiskStore(config.uploadsDir);
+  return config.uploadsProvider === 'supabase' && config.supabase.url && config.supabase.serviceRoleKey
+    ? createSupabaseStore(config)
+    : createDiskStore(config.uploadsDir);
 }
 
 /**

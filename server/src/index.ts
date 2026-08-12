@@ -7,25 +7,24 @@ async function main(): Promise<void> {
   const config = loadConfig();
 
   if (config.env === 'production') {
-    if (!/^(libsql:|https?:|wss:)/.test(config.dbUrl)) {
-      console.warn(
-        '[config] WARNING: running in production with a local file database. On hosts with an ephemeral filesystem (e.g. Render free tier) the database is LOST on restart. Set TURSO_URL + TURSO_AUTH_TOKEN for a hosted Turso database.',
-      );
+    // loadConfig() already refuses to boot when production storage is unsafe;
+    // these lines are a final belt-and-braces log.
+    if (!config.databaseUrl) {
+      console.warn('[config] WARNING: DATABASE_URL not set — local SQLite in use (refused by the production guard in config.ts).');
     }
     if (config.uploadsProvider === 'disk') {
-      console.warn(
-        '[config] WARNING: running in production with disk-based upload storage. On hosts with an ephemeral filesystem (e.g. Render free tier) uploaded assets are LOST on restart. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET to use Cloudflare R2.',
-      );
+      console.warn('[config] WARNING: disk-based upload storage in use — set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in production.');
     }
   }
 
-  await initDb(config.dbUrl, config.tursoAuthToken);
+  await initDb(config.dbUrl);
   const app = createApp(config);
 
-  const server = app.listen(config.port, () => {
-    console.log(`WebWaale API listening on http://localhost:${config.port}`);
+  // Bind explicitly to all interfaces so Render's routing can reach the app.
+  const server = app.listen(config.port, '0.0.0.0', () => {
+    console.log(`WebWaale API listening on 0.0.0.0:${config.port}`);
     console.log(`Environment: ${config.env}`);
-    console.log(`Database: ${config.dbUrl}`);
+    console.log(`Database: ${config.databaseUrl ? 'Supabase PostgreSQL (DATABASE_URL)' : 'local SQLite (dev)'}`);
   });
 
   function shutdown(): void {

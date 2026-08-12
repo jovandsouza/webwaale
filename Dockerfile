@@ -3,22 +3,20 @@
 # WebWaale — single-process production image.
 #
 # Serves the built React client AND the Express API from one Node
-# process (the app's own production mode). The SQLite database runs on
-# Turso (hosted) and client uploads live in Cloudflare R2, so this image
-# needs NO local disk volume — it is safe on hosts with ephemeral
+# process (the app's own production mode). PostgreSQL lives in Supabase
+# (DATABASE_URL) and client uploads live in Supabase Storage, so this
+# image needs NO local disk volume — it is safe on hosts with ephemeral
 # filesystems (Render free tier, etc.).
 #
 # Required env vars at runtime (see .env.production.example):
-#   NODE_ENV=production          (forces strong ADMIN_PASSWORD/AUTH_SECRET)
+#   NODE_ENV=production          (forces strong secrets + hosted storage)
 #   ADMIN_PASSWORD=<strong>      (refuses to boot with the dev default)
 #   AUTH_SECRET=<long random>    (refuses to boot with the dev default)
 #   PUBLIC_URL=https://<your-url>  (used for onboarding links + emails)
-#   TURSO_URL=libsql://...       (hosted SQLite database)
-#   TURSO_AUTH_TOKEN=<token>     (Turso database auth token)
-#   R2_ACCOUNT_ID=<id>           (Cloudflare R2 — upload storage)
-#   R2_ACCESS_KEY_ID=<key>
-#   R2_SECRET_ACCESS_KEY=<secret>
-#   R2_BUCKET=<bucket>
+#   DATABASE_URL=postgresql://...  (Supabase PostgreSQL connection string)
+#   SUPABASE_URL=https://<ref>.supabase.co
+#   SUPABASE_SERVICE_ROLE_KEY=<service-role key>  (server-side only)
+#   SUPABASE_STORAGE_BUCKET=webwaale-assets       (private bucket)
 # Optional: SMTP_* (email), ONBOARDING_NOTIFY_EMAIL, ONBOARDING_TOKEN_TTL_DAYS
 # ------------------------------------------------------------------
 
@@ -52,5 +50,6 @@ COPY --from=build /app/client/dist ./client/dist
 
 EXPOSE 4000
 
-# The app listens on $PORT when the platform sets it, else 4000.
+# The app listens on $PORT when the platform sets it, else 4000 (bound to
+# 0.0.0.0 so Render's routing can reach it).
 CMD ["node", "server/dist/index.js"]

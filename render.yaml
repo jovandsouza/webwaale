@@ -1,0 +1,62 @@
+# ============================================================================
+# WebWaale — Render blueprint (free tier)
+# ============================================================================
+# Usage: Render Dashboard → "New" → "Blueprint" → select this repo → Render
+# reads render.yaml and creates the service. Secrets marked `sync: false`
+# are prompted for in the dashboard — fill them from your Supabase project.
+#
+# The app is fully stateless: PostgreSQL lives in Supabase (DATABASE_URL) and
+# customer uploads live in Supabase Storage. Nothing is stored on Render's
+# ephemeral disk, so free-tier restarts/spin-down lose nothing.
+# ============================================================================
+
+services:
+  - type: web
+    name: webwaale
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Change to your real public URL (Render URL or custom domain).
+      # Used to build onboarding links and absolute links inside emails.
+      - key: PUBLIC_URL
+        value: https://webwaale.onrender.com
+      # --- Secrets: set these in the Render dashboard (never in git) ---
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: AUTH_SECRET
+        sync: false
+      # Supabase PostgreSQL connection string (Dashboard → Connect → URI).
+      # Recommended: the transaction-pooler URL (port 6543).
+      - key: DATABASE_URL
+        sync: false
+      # Supabase project settings (Dashboard → Settings → API):
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      # Service-role key — server-side ONLY, never exposed to the browser.
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Email (Gmail SMTP works — App Password required):
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_SECURE
+        value: "false"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: ADMIN_EMAIL
+        value: dsouzajovan7@gmail.com
+      - key: ONBOARDING_NOTIFY_EMAIL
+        value: jovandsouza5@gmail.com
+      - key: ONBOARDING_TOKEN_TTL_DAYS
+        value: "30"

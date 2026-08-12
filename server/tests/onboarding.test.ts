@@ -44,6 +44,11 @@ const config = loadConfig({
   ENQUIRY_RATE_LIMIT_MAX: '10000',
   LOGIN_RATE_LIMIT_MAX: '10000',
   ONBOARDING_RATE_LIMIT_MAX: '10000',
+  // Always use the local file DB in tests, even if the host shell has a
+  // DATABASE_URL set.
+  DATABASE_URL: '',
+  SUPABASE_URL: '',
+  SUPABASE_SERVICE_ROLE_KEY: '',
 });
 
 let app: Express;

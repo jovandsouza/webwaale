@@ -28,6 +28,12 @@ export function createApp(config = loadConfig()) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    // No private onboarding/admin data in caches; client assets and uploaded
+    // files set their own, more permissive cache headers.
+    if (_req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     next();
   });
 
@@ -49,7 +55,9 @@ export function createApp(config = loadConfig()) {
     }),
   );
 
-  // API routes — anything under /api is JSON-only.
+  // Render health checks can hit either path; register /health before the
+  // SPA fallback so it always returns JSON, never index.html.
+  app.get('/health', healthRouter);
   app.use('/api', healthRouter);
   app.use('/api', createEnquiriesRouter(config));
   app.use('/api/webhooks', createWebhooksRouter(config));
