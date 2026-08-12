@@ -68,7 +68,8 @@ export function createAdminOnboardingRouter(config: ReturnType<typeof loadConfig
   router.post('/forms', asyncHandler(async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const leadId = parseId(String(body.leadId ?? ''));
-    if (Number.isNaN(leadId) || !(await getEnquiryById(leadId))) {
+    const lead = Number.isNaN(leadId) ? null : await getEnquiryById(leadId);
+    if (!lead) {
       res.status(400).json({ error: 'Please provide a valid lead.' });
       return;
     }
@@ -78,11 +79,17 @@ export function createAdminOnboardingRouter(config: ReturnType<typeof loadConfig
       res.status(409).json({ error: 'This lead already has an onboarding form.' });
       return;
     }
-    const pkg = typeof body.package === 'string' ? body.package : '';
-    if (!(ONBOARDING_PACKAGES as readonly string[]).includes(pkg)) {
-      res.status(400).json({ error: 'Please choose a valid package.', allowed: ONBOARDING_PACKAGES });
-      return;
-    }
+    // The lead's package is already captured on the enquiry form, so creation
+    // inherits it when the admin did not pick one explicitly. A missing or
+    // 'not_sure' value falls back to 'essential' rather than dead-ending the
+    // admin flow; the package can still be adjusted afterwards (PATCH).
+    const requestedPkg = typeof body.package === 'string' ? body.package : '';
+    const leadPkg = typeof lead.package === 'string' ? lead.package : '';
+    const pkg = (ONBOARDING_PACKAGES as readonly string[]).includes(requestedPkg)
+      ? requestedPkg
+      : (ONBOARDING_PACKAGES as readonly string[]).includes(leadPkg)
+        ? leadPkg
+        : 'essential';
     const rawTtl = typeof body.ttlDays === 'number' && Number.isFinite(body.ttlDays) ? body.ttlDays : config.onboardingTokenTtlDays;
     const ttlDays = Math.max(0, Math.floor(rawTtl));
     try {

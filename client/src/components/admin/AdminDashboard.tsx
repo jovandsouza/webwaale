@@ -628,6 +628,7 @@ export default function AdminDashboard({ onLogout }: AdminDashboardProps) {
               leadName={selected.name}
               leadBusiness={selected.business_name}
               leadEmail={selected.email}
+              leadPackage={selected.package}
               onOpenSubmission={(formId) => {
                 setSubmissionId(formId);
                 setSelected(null);

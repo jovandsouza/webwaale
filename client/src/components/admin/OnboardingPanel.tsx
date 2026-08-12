@@ -34,11 +34,12 @@ interface OnboardingPanelProps {
   leadName: string;
   leadBusiness: string;
   leadEmail: string;
+  leadPackage: string;
   onOpenSubmission: (formId: number) => void;
   onChanged: () => void;
 }
 
-export default function OnboardingPanel({ leadId, leadName, leadBusiness, leadEmail, onOpenSubmission, onChanged }: OnboardingPanelProps) {
+export default function OnboardingPanel({ leadId, leadName, leadBusiness, leadEmail, leadPackage, onOpenSubmission, onChanged }: OnboardingPanelProps) {
   const [form, setForm] = useState<OnboardingSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -71,7 +72,7 @@ export default function OnboardingPanel({ leadId, leadName, leadBusiness, leadEm
     try {
       const response = await apiRequest<{ link: string; form_id: number; message: string }>('/admin/onboarding/forms', {
         method: 'POST',
-        body: JSON.stringify({ leadId }),
+        body: JSON.stringify({ leadId, package: leadPackage }),
       });
       setLink(response.link);
       setNotice({ ok: true, message: response.message });
@@ -149,6 +150,12 @@ export default function OnboardingPanel({ leadId, leadName, leadBusiness, leadEm
 
       {error && <p className="field-error">{error}</p>}
 
+      {notice && (
+        <p className={notice.ok ? 'notes-saved' : 'field-error'} role="status">
+          {notice.message}
+        </p>
+      )}
+
       {!form ? (
         <>
           <p className="ob-admin-intro">
@@ -207,12 +214,6 @@ export default function OnboardingPanel({ leadId, leadName, leadBusiness, leadEm
               </button>
             )}
           </div>
-
-          {notice && (
-            <p className={notice.ok ? 'notes-saved' : 'field-error'} role="status">
-              {notice.message}
-            </p>
-          )}
 
           {leadEmail && (
             <p className="ob-admin-hint">
