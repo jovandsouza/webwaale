@@ -51,7 +51,7 @@ export default function ContactSection() {
               <h3>Talk to a human</h3>
               <p className="contact-blurb">
                 Prefer WhatsApp or a quick call? You can reach us directly too. We work with
-                businesses all over India, fully remote.
+                businesses all over the world, fully remote.
               </p>
               <ul className="contact-channels">
                 {CHANNELS.map((channel) => (

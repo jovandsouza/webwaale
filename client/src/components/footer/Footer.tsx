@@ -72,7 +72,7 @@ export default function Footer() {
               </li>
               <li>
                 <MapPin size={15} aria-hidden="true" />
-                <span>Working with businesses across India</span>
+                <span>Working with businesses across the world</span>
               </li>
             </ul>
           </div>
